@@ -1,15 +1,20 @@
 #!/usr/bin/env Rscript
 ## =====================================================================
 ## 01_pipeline_main.R
-## Full analysis pipeline of the manuscript "Single-cell and bulk
-## transcriptomics reveal convergent senescence-associated remodeling in
-## osteoarthritic cartilage".
+## Revised analysis pipeline for "Senescence-associated transcriptional
+## programs in osteoarthritic cartilage: a single-cell and bulk re-analysis
+## with explicit cross-cohort and genetic assessment" (submitted to
+## Biology Direct, 2026).
 ##
-## GitHub-ready refactor of the original analysis script
-## "run_all11.R (pipeline v7.6)" cited in the manuscript data-availability
-## statement.  All modules, parameters, output file names (Table S1-S12,
-## Fig 1-10, Fig S0-S13) and the fixed RNG seed (set.seed(123)) are
-## preserved, so results remain directly comparable to the manuscript.
+## Revision goals (post-review):
+##   * donor-level inference and exact small-sample statistics;
+##   * DESeq2 LFC shrinkage, effect-size thresholds and leave-one-donor-out;
+##   * SenMayo specificity checks, a second senescence set and canonical markers;
+##   * direct SenMayo testing in GSE104782 and non-conditional cross-cohort summaries;
+##   * disease-independent trajectory genes and within-group/donor correlations;
+##   * MR/colocalization reported only as exploratory, never as causal proof.
+## Existing output names are retained where possible for compatibility, but
+## numerical results are expected to change and must be regenerated in full.
 ##
 ## Modules
 ##   1  data setup (GSE169454 / GSE104782 / GSE114007; downloads)
@@ -29,7 +34,7 @@
 ##
 ## Requirements
 ##   * R >= 4.2 (cairo backend for TIFF output)
-##   * Bioconductor: GEOquery, DESeq2, limma, ComplexHeatmap,
+##   * Bioconductor: GEOquery, DESeq2, apeglm, limma, ComplexHeatmap,
 ##     clusterProfiler, org.Hs.eg.db, Biobase, monocle3, CellChat (>= 1.6),
 ##     coloc, TxDb.Hsapiens.UCSC.hg38.knownGene
 ##   * CRAN: Seurat (>= v5), harmony, tidyverse, data.table, readxl,
@@ -59,10 +64,44 @@ library(harmony)
 select <- dplyr::select; filter <- dplyr::filter; rename <- dplyr::rename; mutate <- dplyr::mutate
 count <- dplyr::count; summarise <- dplyr::summarise; arrange <- dplyr::arrange; desc <- dplyr::desc
 
-## Repo root + shared helpers (log_msg / run_step / save_fig /
-## dl_with_retry / load_senmayo come from scripts/00_utils.R)
-root <- if (file.exists(file.path(getwd(), "data", "ref"))) getwd() else normalizePath("../")
-source(file.path(root, "scripts", "00_utils.R"))
+## Repo root + shared helpers.  Prefer scripts/R/00_utils.R and retain
+## scripts/00_utils.R as a compatibility path.
+find_utils <- function() {
+  source_file <- NA_character_
+  for (fr in rev(sys.frames())) {
+    candidate <- tryCatch(fr[["ofile"]], error = function(e) NULL)
+    if (!is.null(candidate) && length(candidate) > 0L &&
+        !is.na(candidate[1]) && nzchar(candidate[1])) {
+      source_file <- as.character(candidate[1])
+      break
+    }
+  }
+  script_dir <- if (!is.na(source_file)) {
+    tryCatch(dirname(normalizePath(source_file, mustWork = FALSE)),
+             error = function(e) NA_character_)
+  } else NA_character_
+  starts <- c(script_dir, getwd(),
+              tryCatch(normalizePath("../", mustWork = FALSE), error = function(e) NA_character_),
+              tryCatch(normalizePath("../..", mustWork = FALSE), error = function(e) NA_character_))
+  starts <- starts[!is.na(starts) & nzchar(starts)]
+  for (s in unique(starts)) {
+    p <- tryCatch(normalizePath(s, mustWork = FALSE), error = function(e) NA_character_)
+    if (is.na(p) || !nzchar(p)) next
+    repeat {
+      for (d in c(p, file.path(p, "R"),
+                  file.path(p, "scripts", "R"), file.path(p, "scripts"))) {
+        f <- file.path(d, "00_utils.R")
+        if (file.exists(f)) return(normalizePath(f, mustWork = FALSE))
+      }
+      parent <- dirname(p)
+      if (identical(parent, p)) break
+      p <- parent
+    }
+  }
+  stop("Could not locate 00_utils.R near the sourced script. ",
+       "Keep 00_utils.R in the same scripts directory, scripts/R/, or scripts/.")
+}
+source(find_utils())
 root <- repo_root()
 setwd(root)
 
@@ -71,7 +110,7 @@ for (d in c("data/GSE104782", "data/GSE114007",
   dir.create(d, showWarnings = FALSE, recursive = TRUE)
 log_file <- sprintf("output/logs/run_all_%s.log", format(Sys.time(), "%Y%m%d_%H%M%S"))
 log_msg <- make_logger(log_file)
-log_msg("========== Pipeline start (v7.6, GitHub refactor) ==========")
+log_msg("========== Pipeline start (v8.1, post-review revision with LFC direction checks) ==========")
 
 ## ---------------- 1. 数据就位（本地文件模式） ----------------
 run_step("setup_data", {
@@ -162,34 +201,104 @@ chondro <- subset(merged, idents = c("FC","HomC","preHTC","EffC","RegC"))
 log_msg("软骨细胞数: ", ncol(chondro), "；剔除cluster 5（低质量，n=", sum(merged$seurat_clusters == "5"), "）")
 print(table(chondro$donor_id, Idents(chondro)))   # 验证：正常=HomC/RegC为主，EffC仅见KOA
 
-## ---------------- 4. GSE169454 疾病对比（pseudobulk） ----------------
+## ---------------- 4. GSE169454 疾病对比（donor-level pseudobulk） ----------------
+## Guard against coefficient-orientation errors: after apeglm shrinkage the
+## shrunken LFC must have the same sign as the unshrunken MLE for the large
+## majority of informative genes. A systematic sign flip means shrinkage was
+## applied to the inverse coefficient (e.g. Normal_vs_KOA instead of
+## KOA_vs_Normal), which silently inverts every downstream DEG direction.
+check_shrink_direction <- function(raw_res, shrunk_res, label) {
+  a <- shrunk_res$log2FoldChange; b <- raw_res$log2FoldChange
+  m <- is.finite(a) & is.finite(b) & abs(b) > 0.1
+  if (sum(m) < 100L) stop("Too few genes for shrinkage direction check: ", label)
+  agree <- mean(sign(a[m]) == sign(b[m]))
+  if (agree < 0.8)
+    stop("Shrunken LFC sign disagreement in ", label, " (agreement = ",
+         round(100 * agree, 1), "%). Check factor reference levels and coef orientation.")
+  log_msg(label, " shrunken/unshrunken sign agreement: ", round(100 * agree, 1), "%")
+}
+
+## Guard applied at EXPORT time (not only after shrinkage): every table that
+## leaves the pipeline must keep the sign of the Wald statistic. A mismatch
+## here means the wrong coefficient (e.g. disease_Normal_vs_KOA) was used for
+## the shrunken column, which silently inverts the direction of every gene
+## while leaving p-values intact. This is the defect that produced the
+## sign-flipped Table S1/S2 in the first submission package.
+assert_export_direction <- function(df, label, stat_col = "stat",
+                                    lfc_col = "log2FoldChange", min_agree = 0.95) {
+  stopifnot(all(c(stat_col, lfc_col) %in% colnames(df)))
+  a <- df[[lfc_col]]; b <- df[[stat_col]]
+  m <- is.finite(a) & is.finite(b) & abs(b) > 2
+  if (sum(m) < 100L) stop("Too few genes for export direction check: ", label)
+  agree <- mean(sign(a[m]) == sign(b[m]))
+  if (agree < min_agree)
+    stop("Export direction check FAILED for ", label, ": agreement = ",
+         round(100 * agree, 1), "%. The shrunken log2FoldChange column has the ",
+         "wrong orientation; check the apeglm coef / contrast direction.")
+  log_msg("EXPORT direction check passed: ", label, " (", round(100 * agree, 1),
+          "% sign agreement with Wald stat, n = ", sum(m), ")")
+  invisible(TRUE)
+}
 pb <- AggregateExpression(chondro, group.by = "donor_id", return.seurat = TRUE)
 mt <- chondro@meta.data %>% distinct(donor_id, .keep_all = TRUE)
 pb$disease <- mt$disease[match(colnames(pb), mt$donor_id)]
+pb$donor_id <- colnames(pb)
 dds <- run_step("DESeq2_disease", {
   d <- DESeqDataSetFromMatrix(GetAssayData(pb, layer = "counts"), pb@meta.data, design = ~ disease)
+  d$disease <- relevel(factor(d$disease), ref = "Normal")   # pin reference BEFORE DESeq
   DESeq(d)
 })
 if (is.null(dds)) stop("DESeq2 失败")
-res_dis <- results(dds, contrast = c("disease", "KOA", "Normal"))
-deg_sc <- res_dis %>% as.data.frame() %>% rownames_to_column("gene") %>%
-  filter(padj < 0.05, abs(log2FoldChange) > 0.5) %>% arrange(padj)
+res_dis_raw <- results(dds, contrast = c("disease", "KOA", "Normal"))
+coef_dis <- "disease_KOA_vs_Normal"                          # exact coefficient, no grep
+stopifnot(coef_dis %in% resultsNames(dds))
+res_dis <- lfcShrink(dds, coef = coef_dis, type = "apeglm")
+check_shrink_direction(res_dis_raw, res_dis, "Discovery KOA vs Normal")
+## Keep the unshrunken Wald statistic for rank-based GSEA; all reported
+## effect sizes and DEG calls use the shrunken LFC.
+res_dis$stat <- res_dis_raw$stat
+res_dis$log2FoldChange_unshrunken <- res_dis_raw$log2FoldChange
+res_dis_df <- as.data.frame(res_dis) %>% rownames_to_column("gene")
+assert_export_direction(res_dis_df, "Table 1A (discovery KOA vs Normal)")
+deg_sc <- res_dis_df %>%
+  filter(!is.na(padj), padj < 0.05, abs(log2FoldChange) >= 0.5) %>% arrange(padj)
+write.csv(res_dis_df, "output/tables/Table1_scRNA_disease_all_genes.csv", row.names = FALSE)
 write.csv(deg_sc, "output/tables/Table1_scRNA_disease_DEGs.csv", row.names = FALSE)
-log_msg("scRNA疾病DEG数: ", nrow(deg_sc))
+log_msg("scRNA疾病DEG数（FDR<0.05且|shrunken LFC|>=0.5）: ", nrow(deg_sc),
+        "；仅供体为重复单位，n=3 Normal/4 KOA")
 
-## 阳性对照：MMP13/ADAMTS5/COL10A1应↑；COL2A1/ACAN↑=修复性FC表型（文献一致）
+## Canonical disease and senescence readouts are tabulated without calling
+## any single marker proof of senescence.
 check_genes <- c("MMP13","ADAMTS5","CASP3","COL10A1","COL2A1","ACAN","FRZB","SOX9","COMP","PRG4")
+senescence_markers <- c("CDKN1A","CDKN2A","LMNB1","MKI67","TOP2A","GLB1","TP53")
+marker_out <- res_dis_df %>%
+  filter(gene %in% unique(c(check_genes, senescence_markers))) %>%
+  mutate(marker_class = ifelse(gene %in% senescence_markers,
+                               "senescence_or_proliferation_readout", "OA_reference_gene"))
+assert_export_direction(marker_out, "Table S2 (canonical markers)")
+write.csv(marker_out, "output/tables/TableS1b_canonical_senescence_markers.csv", row.names = FALSE)
 print(res_dis[check_genes, c("log2FoldChange","padj")])
 
-## 敏感性分析：FC亚群内疾病对比（消除构成混杂）
+## FC-internal contrast: this addresses one aspect of compositional
+## confounding but does not remove age or tissue-source confounding.
 fc_cells <- subset(chondro, idents = "FC")
 pb_fc <- AggregateExpression(fc_cells, group.by = "donor_id", return.seurat = TRUE)
 mt_fc <- fc_cells@meta.data %>% distinct(donor_id, .keep_all = TRUE)
 pb_fc$disease <- mt_fc$disease[match(colnames(pb_fc), mt_fc$donor_id)]
 dds_fc <- DESeqDataSetFromMatrix(GetAssayData(pb_fc, layer = "counts"),
-                                 pb_fc@meta.data, design = ~ disease) %>% DESeq()
-res_fc <- results(dds_fc, contrast = c("disease", "KOA", "Normal"))
-write.csv(as.data.frame(res_fc) %>% rownames_to_column("gene"),
+                                 pb_fc@meta.data, design = ~ disease)
+dds_fc$disease <- relevel(factor(dds_fc$disease), ref = "Normal")   # pin reference
+dds_fc <- DESeq(dds_fc)
+res_fc_raw <- results(dds_fc, contrast = c("disease", "KOA", "Normal"))
+coef_fc <- "disease_KOA_vs_Normal"
+stopifnot(coef_fc %in% resultsNames(dds_fc))
+res_fc <- lfcShrink(dds_fc, coef = coef_fc, type = "apeglm")
+check_shrink_direction(res_fc_raw, res_fc, "FC-internal KOA vs Normal")
+res_fc$stat <- res_fc_raw$stat
+res_fc$log2FoldChange_unshrunken <- res_fc_raw$log2FoldChange
+res_fc_df <- as.data.frame(res_fc) %>% rownames_to_column("gene")
+assert_export_direction(res_fc_df, "Table S1 (FC-internal KOA vs Normal)")
+write.csv(res_fc_df,
           "output/tables/TableS1_FC_subtype_DEGs.csv", row.names = FALSE)
 ## ★新增：FC亚群内修复性表型小提琴图（FigS11）
 fc_exp <- FetchData(fc_cells, vars = c("COL2A1","ACAN","COMP","disease")) %>%
@@ -215,10 +324,35 @@ run_step("GSE114007_download", {
   geo_ftp <- "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE114nnn/GSE114007/suppl/%s"
   for (fn in c("GSE114007_OA_normalized.counts.txt.gz", "GSE114007_normal_normalized.counts.txt.gz"))
     dl_with_retry(sprintf(geo_ftp, fn), file.path("data/GSE114007", fn))
+
+  ## GEOquery may attempt a remote request when a series-matrix file is absent;
+  ## download it explicitly so subsequent runs are fully local and reproducible.
+  for (fn in c("GSE114007-GPL11154_series_matrix.txt.gz",
+               "GSE114007-GPL18573_series_matrix.txt.gz")) {
+    local <- file.path("data", fn)
+    if (!file.exists(local)) dl_with_retry(sprintf(geo_ftp, fn), local)
+    if (!file.exists(local)) stop("无法下载或找到 GSE114007 series matrix: ", local)
+  }
 })
+
+## Transient NCBI/GEO failures (for example HTTP 502) should not abort the
+## entire single-cell pipeline after expensive upstream computations.
+get_geo_retry <- function(fn, tries = 5L, wait_sec = 10) {
+  last_error <- NULL
+  for (i in seq_len(tries)) {
+    ans <- tryCatch(getGEO(filename = fn), error = function(e) e)
+    if (!inherits(ans, "error")) return(ans)
+    last_error <- ans
+    log_msg("getGEO失败(", basename(fn), ") 第", i, "/", tries, "次: ",
+            conditionMessage(ans), ifelse(i < tries, paste0("；", wait_sec, "秒后重试"), ""))
+    if (i < tries) Sys.sleep(wait_sec)
+  }
+  stop("多次读取GEO元数据失败: ", fn, " | ", conditionMessage(last_error))
+}
+
 ## 稳健解析：扫描所有characteristics列（两平台列数不同）
 parse_geo114 <- function(fn) {
-  pd <- Biobase::pData(getGEO(filename = fn)) 
+  pd <- Biobase::pData(get_geo_retry(fn))
   ch_cols <- colnames(pd)[str_detect(colnames(pd), "characteristics")]
   get_field <- function(pattern) {
     out <- rep(NA_character_, nrow(pd))
@@ -237,8 +371,17 @@ parse_geo114 <- function(fn) {
                              str_detect(tolower(title), "oa|osteoarthritis") ~ "KOA",
                              TRUE ~ "Normal"))
 }
-pd114 <- bind_rows(parse_geo114("data/GSE114007-GPL11154_series_matrix.txt.gz"),
-                   parse_geo114("data/GSE114007-GPL18573_series_matrix.txt.gz"))
+
+## Cache parsed sample metadata so later reruns do not depend on GEO availability.
+pd114_cache <- "output/tables/TableS2a_GSE114007_sample_metadata.csv"
+if (file.exists(pd114_cache)) {
+  pd114 <- read.csv(pd114_cache, stringsAsFactors = FALSE)
+  log_msg("使用已缓存的GSE114007样本元数据: ", pd114_cache)
+} else {
+  pd114 <- bind_rows(parse_geo114("data/GSE114007-GPL11154_series_matrix.txt.gz"),
+                     parse_geo114("data/GSE114007-GPL18573_series_matrix.txt.gz"))
+  write.csv(pd114, pd114_cache, row.names = FALSE)
+}
 print(as.data.frame(pd114))
 stopifnot(nrow(pd114) == 38, all(!is.na(pd114$age_yr)),
           sum(pd114$disease == "Normal") == 18, sum(pd114$disease == "KOA") == 20)
@@ -257,16 +400,38 @@ pd_expr <- tibble(title = colnames(E_all)) %>%
   mutate(disease = factor(disease, levels = c("Normal","KOA")))
 stopifnot(all(!is.na(pd_expr$age_yr)))
 
-## 过滤：去除含NA基因与低表达基因（清除平台伪影如DAZ2）
+## GEO supplies normalized counts here.  Do not feed their linear scale
+## directly to limma: use log2 transformation and an intensity-dependent
+## trend.  If raw integer counts become available, replace this block with
+## DESeq2 or voom and record that sensitivity analysis separately.
 keep <- rowSums(!is.na(E_all)) == ncol(E_all) & rowMeans(E_all, na.rm = TRUE) > 2
 log_msg("基因过滤: ", sum(keep), "/", length(keep), " 保留")
-E_f <- E_all[keep, ]
+E_f <- log2(E_all[keep, , drop = FALSE] + 0.5)
 
 design114 <- model.matrix(~ platform + sex + age_yr * disease, data = pd_expr)
-fit_f <- lmFit(E_f[, pd_expr$title], design114) %>% eBayes()
+fit_f <- lmFit(E_f[, pd_expr$title], design114) %>% eBayes(trend = TRUE)
 res_inter_bulk <- topTable(fit_f, coef = "age_yr:diseaseKOA", number = Inf, adjust.method = "BH") %>%
   rownames_to_column("gene")
 write.csv(res_inter_bulk, "output/tables/Table2_bulk_interaction_genes.csv", row.names = FALSE)
+
+## Sensitivity analysis restricted to the age range shared by both groups.
+age_min <- max(tapply(pd_expr$age_yr, pd_expr$disease, min))
+age_max <- min(tapply(pd_expr$age_yr, pd_expr$disease, max))
+idx_age <- pd_expr$age_yr >= age_min & pd_expr$age_yr <= age_max
+if (sum(idx_age) >= 8L && length(unique(pd_expr$disease[idx_age])) == 2L) {
+  pd_age <- droplevels(pd_expr[idx_age, , drop = FALSE])
+  design_age <- model.matrix(~ platform + sex + age_yr * disease, data = pd_age)
+  fit_age <- lmFit(E_f[, pd_age$title, drop = FALSE], design_age) %>% eBayes(trend = TRUE)
+  res_age_overlap <- topTable(fit_age, coef = "age_yr:diseaseKOA", number = Inf,
+                              adjust.method = "BH") %>% rownames_to_column("gene")
+  write.csv(res_age_overlap, "output/tables/TableS2b_bulk_interaction_common_age_range.csv",
+            row.names = FALSE)
+  log_msg("共同年龄范围敏感性分析: ", age_min, "-", age_max,
+          " 岁；n=", nrow(pd_age), "；交互FDR<0.05: ",
+          sum(res_age_overlap$adj.P.Val < 0.05, na.rm = TRUE))
+} else {
+  log_msg("共同年龄范围内样本不足，未进行交互模型敏感性分析")
+}
 
 ## 模型诊断（补充验证）
 age_main <- topTable(fit_f, coef = "age_yr", number = Inf, adjust.method = "BH") %>% rownames_to_column("gene")
@@ -277,16 +442,17 @@ log_msg("年龄主效应FDR<0.05: ", sum(age_main$adj.P.Val < 0.05),
         "；未校正p<0.01: ", sum(res_inter_bulk$P.Value < 0.01))
 save_fig("FigS2_interaction_p_hist", 6, 4, {
 hist(res_inter_bulk$P.Value, breaks = 50, main = "Interaction p-value distribution",
-     xlab = "P value"); })   # ★v7.4-审稿意见5：去掉默认变量名
+     xlab = "P value"); })
 
-## 探索性差异衰老基因（名义p<0.01 + 与scRNA同方向，hypothesis-generating）
+## Nominal exploratory candidates only.  Sign matching is a descriptive
+## filter, not independent validation or evidence of an aging-OA mechanism.
 deg_inter_explore <- res_inter_bulk %>% filter(P.Value < 0.01)
-high_conf <- inner_join(deg_sc %>% select(gene, sc_lfc = log2FoldChange),
+exploratory_candidates <- inner_join(deg_sc %>% select(gene, sc_lfc = log2FoldChange),
                         deg_inter_explore %>% select(gene, slope_inter = logFC, p_inter = P.Value),
                         by = "gene") %>%
   filter(sign(sc_lfc) == sign(slope_inter))
-write.csv(high_conf, "output/tables/Table3_high_confidence_genes.csv", row.names = FALSE)
-log_msg("高置信基因数(探索性): ", nrow(high_conf))
+write.csv(exploratory_candidates, "output/tables/Table3_exploratory_age_disease_candidates.csv", row.names = FALSE)
+log_msg("名义探索候选基因数（无FDR支持，不得称high-confidence）: ", nrow(exploratory_candidates))
 
 ## ---------------- 6. GSE104782 分级配对验证 ----------------
 ## 【已实测】xlsx 1600细胞×8列，Cell命名 OA{1-10}_S{0-4}.{n}；1464细胞有Cluster
@@ -318,16 +484,67 @@ run_step("GSE104782", {
   dds782 <- DESeqDataSetFromMatrix(GetAssayData(pb782[, keep782], layer = "counts"),
                                    pb782@meta.data[keep782, ], design = ~ patient + severity)
   dds782$severity <- relevel(factor(dds782$severity), ref = "Mild")
-  res782 <- DESeq(dds782) %>% results(contrast = c("severity","Severe","Mild")) %>%
-    as.data.frame() %>% rownames_to_column("gene") %>%
-    filter(padj < 0.05, abs(log2FoldChange) > 0.5)
+  dds782 <- DESeq(dds782)
+  res782_raw <- results(dds782, contrast = c("severity","Severe","Mild"))
+  coef782 <- "severity_Severe_vs_Mild"
+  stopifnot(coef782 %in% resultsNames(dds782))
+  res782_shrunk <- lfcShrink(dds782, coef = coef782, type = "apeglm")
+  check_shrink_direction(res782_raw, res782_shrunk, "GSE104782 Severe vs Mild")
+  res782_shrunk$stat <- res782_raw$stat
+  res782_shrunk$log2FoldChange_unshrunken <- res782_raw$log2FoldChange
+  res782_all <- as.data.frame(res782_shrunk) %>% rownames_to_column("gene")
+  res782 <- res782_all %>%
+    filter(!is.na(padj), padj < 0.05, abs(log2FoldChange) >= 0.5)
+  write.csv(res782_all, "output/tables/TableS4_GSE104782_paired_severity_all_genes.csv", row.names = FALSE)
   write.csv(res782, "output/tables/TableS4_GSE104782_paired_severity.csv", row.names = FALSE)
+
+  ## Direct SenMayo evaluation in the OA-only cohort.  This tests severity-
+  ## associated enrichment; it is not a Normal-versus-OA replication.
+  senmayo <- load_senmayo(root)
+  go_senescence <- read_symbol_file(file.path(root, "data", "ref", "go_cellular_senescence_099.txt"))
+  t2g_782 <- bind_rows(data.frame(term = "SenMayo", gene = senmayo),
+                       data.frame(term = "GO_cellular_senescence", gene = go_senescence))
+  gl782 <- res782_raw$stat; names(gl782) <- rownames(res782_raw)
+  gl782 <- sort(gl782[is.finite(gl782)], decreasing = TRUE)
+  set.seed(123)
+  ## pvalueCutoff = 1: see note above; otherwise Table S5A is exported empty
+  ## whenever neither senescence set reaches the default 0.05 cutoff.
+  gsea_782 <- GSEA(gl782, TERM2GENE = t2g_782, pAdjustMethod = "BH",
+                   minGSSize = 5, eps = 0, pvalueCutoff = 1)
+  stopifnot(all(c("SenMayo", "GO_cellular_senescence") %in% gsea_782@result$ID))
+  write.csv(gsea_782@result, "output/tables/TableS4b_GSE104782_senescence_GSEA.csv", row.names = FALSE)
+
+  ## Patient-paired pseudobulk VST score as a complementary effect-size view.
+  vsd782 <- vst(dds782, blind = FALSE)
+  sen782_genes <- intersect(senmayo, rownames(vsd782))
+  ## colData already contains pb_id, so use a distinct row-name column to
+  ## avoid a duplicated `pb_id` during tidyverse operations.
+  sen782_score <- colData(dds782) %>% as.data.frame() %>% rownames_to_column("pb_sample") %>%
+    select(pb_sample, patient, severity) %>%
+    mutate(SenMayo_vst_mean = colMeans(assay(vsd782)[sen782_genes, , drop = FALSE]))
+  sen782_wide <- sen782_score %>% select(patient, severity, SenMayo_vst_mean) %>%
+    pivot_wider(names_from = severity, values_from = SenMayo_vst_mean) %>%
+    filter(!is.na(Mild), !is.na(Severe)) %>% mutate(delta = Severe - Mild)
+  paired782 <- exact_wilcox(sen782_wide$Severe, sen782_wide$Mild, paired = TRUE)
+  write.csv(sen782_wide, "output/tables/TableS4c_GSE104782_paired_SenMayo_scores.csv", row.names = FALSE)
+  write.csv(data.frame(n_pairs = nrow(sen782_wide), median_delta = median(sen782_wide$delta),
+                       P_two_sided = paired782$p.value),
+            "output/tables/TableS4d_GSE104782_paired_SenMayo_test.csv", row.names = FALSE)
+
+  ## Report both the prespecified doubly significant subset and all common
+  ## genes.  The former is explicitly conditional and not a validation rate.
   cross_valid <- inner_join(deg_sc %>% select(gene, sc_lfc = log2FoldChange),
                             res782 %>% select(gene, lfc_104782 = log2FoldChange), by = "gene") %>%
     mutate(direction_consistent = sign(sc_lfc) == sign(lfc_104782))
-  write.csv(cross_valid, "output/tables/Table4_cross_validation.csv", row.names = FALSE)
-  log_msg("GSE104782交叉验证: ", nrow(cross_valid), "基因，方向一致率 ",
-          round(mean(cross_valid$direction_consistent)*100,1), "%")
+  cross_all <- inner_join(res_dis_df %>% select(gene, sc_lfc = log2FoldChange, sc_padj = padj),
+                          res782_all %>% select(gene, lfc_104782 = log2FoldChange, padj_104782 = padj),
+                          by = "gene") %>%
+    mutate(direction_consistent = sign(sc_lfc) == sign(lfc_104782))
+  write.csv(cross_valid, "output/tables/Table4_cross_validation_significant_in_both.csv", row.names = FALSE)
+  write.csv(cross_all, "output/tables/Table4b_cross_cohort_all_common_genes.csv", row.names = FALSE)
+  log_msg("GSE104782严重度一致性（仅限双显著基因，非OA验证率）: ", nrow(cross_valid),
+          "基因，", round(mean(cross_valid$direction_consistent)*100,1),
+          "%；全部共同基因n=", nrow(cross_all))
 })
 
 ## ---------------- 7. 可视化 ----------------
@@ -358,7 +575,7 @@ plot_bulk_trend <- function(g) {
          subtitle = paste0("age × disease interaction p = ", signif(p_g, 2)))  # ★v7.4-审稿意见4a
 }
 save_fig("Fig2_bulk_age_trends", 12, 7, {
-print(wrap_plots(lapply(high_conf$gene[1:min(6, nrow(high_conf))], plot_bulk_trend),
+print(wrap_plots(lapply(exploratory_candidates$gene[1:min(6, nrow(exploratory_candidates))], plot_bulk_trend),
                  ncol = 3, guides = "collect") &                        # ★ 图例收集
       theme(legend.position = "right"))
 })
@@ -429,7 +646,7 @@ print(ggplot(comp, aes(donor_id, pct, fill = celltype)) +
       scale_fill_manual(values = group_cols))
 })
 
-## ---------------- 8. 功能富集（GO + SenMayo ORA + GSEA） ----------------
+## ---------------- 8. 功能富集与基因集特异性 ----------------
 ego_up <- enrichGO(deg_sc %>% filter(log2FoldChange > 0) %>% pull(gene),
                    OrgDb = org.Hs.eg.db, keyType = "SYMBOL", ont = "BP")
 ego_dn <- enrichGO(deg_sc %>% filter(log2FoldChange < 0) %>% pull(gene),
@@ -437,13 +654,10 @@ ego_dn <- enrichGO(deg_sc %>% filter(log2FoldChange < 0) %>% pull(gene),
 write.csv(ego_up@result, "output/tables/TableS5_GO_up.csv", row.names = FALSE)
 write.csv(ego_dn@result, "output/tables/TableS6_GO_down.csv", row.names = FALSE)
 
-## SenMayo gene set (Saul et al. Nat Commun 2022; 125 human genes).
-## Loaded by scripts/00_utils.R with priority: data/ref/senmayo_125_human.txt
-## -> original supplementary xlsx -> 39-gene core SASP fallback.
 senmayo <- load_senmayo(root)
-t2g <- data.frame(term = "SenMayo", gene = senmayo)
-
-## ORA（universe必须是scRNA背景！）+ GSEA（捕捉分布式偏移——主检验）
+go_senescence <- read_symbol_file(file.path(root, "data", "ref", "go_cellular_senescence_099.txt"))
+t2g <- bind_rows(data.frame(term = "SenMayo", gene = senmayo),
+                 data.frame(term = "GO_cellular_senescence", gene = go_senescence))
 universe_sc <- rownames(res_dis)
 ego_sen_up <- enricher(deg_sc %>% filter(log2FoldChange > 0) %>% pull(gene),
                        TERM2GENE = t2g, universe = universe_sc, pAdjustMethod = "BH")
@@ -451,66 +665,105 @@ ego_sen_dn <- enricher(deg_sc %>% filter(log2FoldChange < 0) %>% pull(gene),
                        TERM2GENE = t2g, universe = universe_sc, pAdjustMethod = "BH")
 gene_list <- res_dis$stat
 names(gene_list) <- rownames(res_dis)
-gene_list <- sort(gene_list, decreasing = TRUE)
-set.seed(123)   # ★v7.2：置换检验需固定种子，保证TableS7与Fig7数字一致、结果可复现
-gsea_sen <- GSEA(gene_list, TERM2GENE = t2g, pAdjustMethod = "BH", minGSSize = 5, eps = 0)
-## ★v7.4-审稿意见1：p.adj以科学计数法字符串写入CSV，防止下溢显示为0
+gene_list <- sort(gene_list[is.finite(gene_list)], decreasing = TRUE)
+set.seed(123)
+## pvalueCutoff = 1 is required: clusterProfiler's default (0.05) silently
+## DROPS non-significant terms, which removed the GO:0090398 row from Table S7A
+## even though the manuscript reports that term as tested and non-significant.
+gsea_sen <- GSEA(gene_list, TERM2GENE = t2g, pAdjustMethod = "BH",
+                 minGSSize = 5, eps = 0, pvalueCutoff = 1)
 gsea_out <- gsea_sen@result
+stopifnot(all(c("SenMayo", "GO_cellular_senescence") %in% gsea_out$ID))
+gsea_out$n_genes_reference <- c(SenMayo = length(senmayo),
+                                GO_cellular_senescence = length(go_senescence))[gsea_out$ID]
+gsea_out$n_genes_tested <- gsea_out$setSize
 for (cc in c("pvalue","p.adjust","qvalue")) {
-  if (is.numeric(gsea_out[[cc]]))
-    gsea_out[[cc]] <- formatC(gsea_out[[cc]], format = "e", digits = 3)
+  if (is.numeric(gsea_out[[cc]])) gsea_out[[cc]] <- formatC(gsea_out[[cc]], format = "e", digits = 3)
 }
-write.csv(gsea_out, "output/tables/TableS7_GSEA_SenMayo.csv", row.names = FALSE)
-log_msg("GSEA(SenMayo): NES=", round(gsea_sen@result$NES[1], 2),
-        " p=", signif(gsea_sen@result$p.adjust[1], 3),
-        "（ORA阴性而GSEA阳性=SASP分布式上调，方法学上需并列报告）")
+write.csv(gsea_out, "output/tables/TableS7_GSEA_senescence_sets.csv", row.names = FALSE)
 
-## ---------------- 9. 单细胞SASP评分（供体水平，避免假重复） ----------------
+## Explicit expression-matched null for the SenMayo Wald-statistic shift.
+null_senmayo <- expression_matched_null(res_dis_df, senmayo, B = 1000L)
+null_go <- expression_matched_null(res_dis_df, go_senescence, B = 1000L)
+null_out <- data.frame(
+  gene_set = c("SenMayo", "GO_cellular_senescence"),
+  gene_set_size = c(null_senmayo$gene_set_size, null_go$gene_set_size),
+  observed_mean_stat = c(null_senmayo$observed_mean_stat, null_go$observed_mean_stat),
+  null_mean = c(null_senmayo$null_mean, null_go$null_mean),
+  empirical_p_two_sided = c(null_senmayo$empirical_p_two_sided,
+                            null_go$empirical_p_two_sided))
+write.csv(null_out, "output/tables/TableS7b_expression_matched_gene_set_null.csv", row.names = FALSE)
+log_msg("SenMayo表达匹配随机基因集经验P=", null_senmayo$empirical_p_two_sided,
+        "；该检验只评估基因集特异性，不证明细胞衰老")
+
+## ---------------- 9. 供体水平评分与敏感性分析 ----------------
 chondro <- AddModuleScore(chondro, features = list(senmayo), name = "SenMayo")
+go_present <- intersect(go_senescence, rownames(chondro))
+chondro <- AddModuleScore(chondro, features = list(go_present), name = "GOsenescence")
 sen_by_donor <- chondro@meta.data %>%
   group_by(donor_id, disease) %>%
-  summarise(SenMayo = mean(SenMayo1), .groups = "drop") %>%
-  mutate(disease = factor(disease, levels = c("Normal","KOA")))   # ★新增：Normal左、KOA右
+  summarise(SenMayo = mean(SenMayo1), GO_senescence = mean(GOsenescence1),
+            n_cells = n(), .groups = "drop") %>%
+  mutate(disease = factor(disease, levels = c("Normal","KOA")))
 print(as.data.frame(sen_by_donor))
-sen_test <- wilcox.test(SenMayo ~ disease, data = sen_by_donor)
-log_msg("SenMayo评分 donor-level wilcox p = ", signif(sen_test$p.value, 3),
-        "（n=3v4时最小可达p≈0.057；完全分离时报告效应量+该说明）")
-## ★ 新增：效应量计算（AUC + 中位数倍数），放在画图之前
-auc_val  <- as.numeric(pROC::auc(sen_by_donor$disease, sen_by_donor$SenMayo))
-med_diff <- median(sen_by_donor$SenMayo[sen_by_donor$disease == "KOA"]) /
-            median(sen_by_donor$SenMayo[sen_by_donor$disease == "Normal"])
-log_msg("SenMayo: AUC = ", round(auc_val, 2),
-        "；KOA/Normal中位数倍数 = ", round(med_diff, 1))
+sen_test <- exact_wilcox(sen_by_donor$SenMayo[sen_by_donor$disease == "KOA"],
+                         sen_by_donor$SenMayo[sen_by_donor$disease == "Normal"])
+auc_obj <- donor_auc(sen_by_donor$SenMayo, sen_by_donor$disease, positive = "KOA")
+auc_val <- auc_obj$estimate
+med_eff <- median_effect(sen_by_donor$SenMayo[sen_by_donor$disease == "KOA"],
+                         sen_by_donor$SenMayo[sen_by_donor$disease == "Normal"])
+med_diff <- med_eff$median_ratio
+sen_summary <- data.frame(
+  n_KOA = sum(sen_by_donor$disease == "KOA"),
+  n_Normal = sum(sen_by_donor$disease == "Normal"),
+  exact_wilcox_p = sen_test$p.value,
+  AUC = auc_val, AUC_CI_low = auc_obj$ci_low, AUC_CI_high = auc_obj$ci_high,
+  median_KOA = med_eff$median_x, median_Normal = med_eff$median_y,
+  median_difference = med_eff$median_difference,
+  median_ratio_if_both_positive = med_diff)
+write.csv(sen_summary, "output/tables/TableS8b_SenMayo_donor_summary.csv", row.names = FALSE)
 
-## ★新增：FigS12 亚群×SenMayo箱线图
-save_fig("FigS12_senmayo_by_subtype", 7, 4, {
-print(chondro@meta.data %>%
-  mutate(ct = as.character(Idents(chondro)),
-         disease = factor(disease, levels = c("Normal","KOA"))) %>%
-  ggplot(aes(reorder(ct, SenMayo1, median), SenMayo1, fill = disease)) +
-  geom_boxplot(outlier.size = 0.1) +
-  coord_flip() +
-  scale_fill_manual(values = c("Normal"="#00A087","KOA"="#E64B35"),
-                    breaks = c("Normal","KOA")) +
-  labs(x = NULL, y = "SenMayo score", fill = NULL))
+## Leave-one-donor-out effect: mean OA-Normal donor-score difference.
+loo_sen <- bind_rows(lapply(sen_by_donor$donor_id, function(d) {
+  z <- sen_by_donor %>% filter(donor_id != d)
+  data.frame(omitted_donor = d,
+             mean_difference_KOA_minus_Normal =
+               mean(z$SenMayo[z$disease == "KOA"]) - mean(z$SenMayo[z$disease == "Normal"]),
+             min_KOA_above_max_Normal =
+               min(z$SenMayo[z$disease == "KOA"]) > max(z$SenMayo[z$disease == "Normal"]))
+}))
+write.csv(loo_sen, "output/tables/TableS8c_SenMayo_leave_one_donor_out.csv", row.names = FALSE)
+
+## Donor-by-subtype scores replace cell-level boxplots for interpretation.
+sen_by_subtype_donor <- chondro@meta.data %>%
+  mutate(celltype = as.character(Idents(chondro))) %>%
+  group_by(donor_id, disease, celltype) %>%
+  summarise(SenMayo = mean(SenMayo1), GO_senescence = mean(GOsenescence1),
+            n_cells = n(), .groups = "drop")
+write.csv(sen_by_subtype_donor, "output/tables/TableS8d_SenMayo_by_subtype_and_donor.csv", row.names = FALSE)
+save_fig("FigS12_senmayo_by_subtype", 8, 4.5, {
+print(ggplot(sen_by_subtype_donor, aes(celltype, SenMayo, color = disease)) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.65), size = 2) +
+  scale_color_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
+  labs(x = NULL, y = "Donor-level mean SenMayo score", color = NULL,
+       title = "Subtype-resolved SenMayo scores (each point is one donor)") +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1)))
 })
-
-## ★新增：FigS13 SenMayo UMAP FeaturePlot
 save_fig("FigS13_senmayo_featureplot", 7, 5.5, {
 print(FeaturePlot(chondro, features = "SenMayo1", pt.size = 0.2) +
-      scale_color_viridis_c() + labs(title = "SenMayo score"))
+      scale_color_viridis_c() + labs(title = "SenMayo-associated module score"))
 })
-
 save_fig("Fig6_senmayo_score", 6, 5, {
 print(ggplot(sen_by_donor, aes(disease, SenMayo, fill = disease)) +
-      geom_boxplot() + geom_jitter(width = .1) +
-      scale_fill_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +   # ★新增：与Fig1c配色一致
-      theme(legend.position = "none",
-      plot.title = element_text(size = 11, margin = margin(t = 6, b = 6))) +
-      labs(title = paste0("SenMayo score | wilcox p = ", signif(sen_test$p.value, 3),
-                    ", AUC = ", round(auc_val, 2),
-                    ", median fold = ", round(med_diff, 1), "×"),
-     x = NULL, y = "SenMayo score"))
+      geom_boxplot(outlier.shape = NA) +
+      geom_point(position = position_jitter(width = .08, height = 0), size = 2) +
+      scale_fill_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
+      theme(legend.position = "none") +
+      labs(title = "Donor-level SenMayo-associated score",
+           subtitle = paste0("Exact Wilcoxon p = ", signif(sen_test$p.value, 3),
+                             "; AUC = ", round(auc_val, 2),
+                             " [", round(auc_obj$ci_low, 2), ", ", round(auc_obj$ci_high, 2), "]"),
+           x = NULL, y = "SenMayo score"))
 })
 write.csv(sen_by_donor, "output/tables/TableS8_SenMayo_by_donor.csv", row.names = FALSE)
 
@@ -518,7 +771,7 @@ write.csv(sen_by_donor, "output/tables/TableS8_SenMayo_by_donor.csv", row.names 
 ## 依赖：TwoSampleMR/MRInstruments/ieugwasr（Windows手动zip安装，见README）
 ## ★令牌在 .Renviron（OPENGWAS_JWT=xxx），勿写入脚本
 run_step("MR", {
-  if (is.null(high_conf) || nrow(high_conf) == 0) { log_msg("!! 无高置信基因，跳过MR"); return(NULL) }
+  if (is.null(exploratory_candidates) || nrow(exploratory_candidates) == 0) { log_msg("!! 无探索性候选基因，跳过MR"); return(NULL) }
   library(TwoSampleMR); library(MRInstruments)
   if (nzchar(Sys.getenv("OPENGWAS_JWT")))
     httr::set_config(httr::add_headers(Authorization = paste("Bearer", Sys.getenv("OPENGWAS_JWT"))))
@@ -526,14 +779,14 @@ run_step("MR", {
   data(gtex_eqtl)
   ## 组织名是空格格式（实测），不是下划线
   proxy_tissues <- c("Cells Transformed fibroblasts", "Whole Blood", "Muscle Skeletal")
-  exposure_list <- compact(setNames(map(high_conf$gene, function(g) {
+  exposure_list <- compact(setNames(map(exploratory_candidates$gene, function(g) {
     sub <- subset(gtex_eqtl, gene_name == g & tissue %in% proxy_tissues)
     if (nrow(sub) == 0) return(NULL)
     x <- format_gtex_eqtl(sub)
     x$F_stat <- (x$beta.exposure / x$se.exposure)^2
     filter(x, F_stat > 10)
-  }), high_conf$gene))
-  log_msg("有cis-eQTL工具变量的基因: ", length(exposure_list), "/", nrow(high_conf))
+  }), exploratory_candidates$gene))
+  log_msg("有cis-eQTL工具变量的基因: ", length(exposure_list), "/", nrow(exploratory_candidates))
   exposure_clumped <- compact(map(exposure_list, function(x)
     tryCatch(clump_data(x, clump_r2 = 0.001, clump_kb = 10000),
              error = function(e) { log_msg("clump失败(", e$message, ")"); NULL })))
@@ -555,24 +808,27 @@ run_step("MR", {
           paste(names(table(mr_summary$method)), collapse = "/"))
 
   wr <- mr_summary %>% filter(method %in% c("Wald ratio", "Inverse variance weighted")) %>%
-    select(gene, outcome, method, b, se, pval) %>% arrange(pval)
+    select(gene, outcome, method, b, se, pval) %>%
+    mutate(pval_BH_all_MR_tests = p.adjust(pval, method = "BH")) %>% arrange(pval)
   print(as.data.frame(wr))
-  ## 候选：p<0.05 + Steiger方向正确（steiger_df按基因去重，防join膨胀）
+  ## Exploratory nominal associations only; neither nominal significance nor
+  ## direction matching establishes causality.
   steiger_df <- map_dfr(mr_results, ~ tryCatch(as.data.frame(.x$steiger), error = function(e) NULL), .id = "gene")
   if (nrow(steiger_df) > 0) steiger_df <- steiger_df %>% distinct(gene, .keep_all = TRUE)
-  wr_causal <- wr %>% filter(pval < 0.05) %>% distinct(gene, outcome, .keep_all = TRUE)
+  wr_nominal <- wr %>% filter(pval < 0.05) %>% distinct(gene, outcome, .keep_all = TRUE)
   if (nrow(steiger_df) > 0)
-    wr_causal <- wr_causal %>%
+    wr_nominal <- wr_nominal %>%
       left_join(steiger_df %>% select(gene, correct_causal_direction), by = "gene") %>%
       filter(is.na(correct_causal_direction) | correct_causal_direction)
-  ## ★修正1：方向终检赋值回wr_causal（并写入Table6）
-  if (nrow(wr_causal) > 0)
-    wr_causal <- wr_causal %>%
-      left_join(high_conf %>% select(gene, sc_lfc, slope_inter), by = "gene") %>%
+  if (nrow(wr_nominal) > 0)
+    wr_nominal <- wr_nominal %>%
+      left_join(exploratory_candidates %>% select(gene, sc_lfc, slope_inter), by = "gene") %>%
       mutate(direction_match = sign(b) == sign(sc_lfc) | sign(b) == sign(slope_inter))
-  write.csv(wr_causal, "output/tables/Table6_MR_causal_genes.csv", row.names = FALSE)
-  print(as.data.frame(wr_causal))
-  log_msg("MR名义阳性(p<0.05，未校正多重检验): ", nrow(wr_causal), "个组合")
+  write.csv(wr_nominal, "output/tables/Table6_MR_nominal_exploratory_associations.csv", row.names = FALSE)
+  print(as.data.frame(wr_nominal))
+  log_msg("MR名义阳性(p<0.05): ", nrow(wr_nominal),
+          " 个组合；BH校正后阳性: ", sum(wr$pval_BH_all_MR_tests < 0.05, na.rm = TRUE),
+          "；不得称为causal genes")
 
   ## ========== 公共数据：全部Wald ratio检验（Fig5和FigS10共用） ==========
   wr_all <- mr_summary %>% filter(method == "Wald ratio") %>%
@@ -580,11 +836,11 @@ run_step("MR", {
            lo = b - 1.96 * se, hi = b + 1.96 * se)
 
   ## ========== 正文 Fig5：5个名义阳性检验的效应量森林图 ==========
-  if (nrow(wr_causal) > 0) {
-    ## ★修正2：用outcome全名join（wr_causal没有outcome_id列）
+  if (nrow(wr_nominal) > 0) {
+    ## ★修正2：用outcome全名join（wr_nominal没有outcome_id列）
     wr_pos <- wr_all %>%
-      semi_join(wr_causal %>% select(gene, outcome), by = c("gene", "outcome")) %>%
-      left_join(wr_causal %>% select(gene, outcome, direction_match),
+      semi_join(wr_nominal %>% select(gene, outcome), by = c("gene", "outcome")) %>%
+      left_join(wr_nominal %>% select(gene, outcome, direction_match),
                 by = c("gene", "outcome"))
     save_fig("Fig5_MR_positive", 7.5, 3.5, {
     print(ggplot(wr_pos, aes(b, paste(gene, outcome_id), color = direction_match)) +
@@ -617,7 +873,7 @@ run_step("MR", {
   log_msg("FigS10_MR_forest_all 已生成（", nrow(wr_all), "个检验）")
 
   ## 关键对象落盘，防会话丢失
-  save(mr_results, mr_summary, wr, wr_causal, wr_all, high_conf,
+  save(mr_results, mr_summary, wr, wr_nominal, wr_all, exploratory_candidates,
        file = "output/MR_results.RData")
 })
 
@@ -634,14 +890,15 @@ meta_all <- chondro@meta.data %>%
   rownames_to_column("cell") %>%
   mutate(ct = as.character(Idents(chondro)))
 
-## ① CellChat输入：4个共有亚群，每亚群每疾病≤4000
+## ① CellChat输入：4个共有亚群；每供体×亚群均衡抽样，避免单个供体
+## 或疾病组主导结果。CellChat仍为探索性推断，不提供供体级因果检验。
 cells_cc <- meta_all %>%
   filter(ct %in% c("FC","HomC","preHTC","RegC")) %>%
-  group_by(disease, ct) %>% slice_sample(n = 4000) %>% pull(cell)
+  group_by(donor_id, disease, ct) %>% slice_sample(n = 1000) %>% pull(cell)
 
-## ② 顺手把模块14的tr_obj存盘（之后删chondro也能跑Monocle2）
+## ② 轨迹对象同样按供体×亚群抽样。
 cells_tr <- meta_all %>%
-  group_by(disease, ct) %>% slice_sample(n = 2500) %>% pull(cell)
+  group_by(donor_id, disease, ct) %>% slice_sample(n = 600) %>% pull(cell)
 saveRDS(subset(chondro, cells = cells_tr), "output/tr_obj.rds")
 saveRDS(chondro, "output/chondro_backup.rds")          # 保险备份
 
@@ -731,7 +988,9 @@ df9a <- bind_rows(
   tibble(disease = "KOA",    measure = "Interaction strength",
          value = sum(cc_K@net$weight))) %>%
   mutate(disease = factor(disease, levels = c("Normal","KOA")))
-print(df9a)   # ★自检：应为 346/466、0.592/1.062
+print(df9a)   # ★自检（定稿运行）：Normal 173 / KOA 446 个互作，强度 0.618 / 1.449；
+              # 与 Table S9A/S9B 的 sum(prob)、投稿版 Figure 5A 及正文一致。
+              # 若改变抽样/细胞数后重跑，这三处（图、表、正文）必须同步更新。
 
 mk9a <- function(d, ylab) {
   ggplot(d, aes(disease, value, fill = disease)) +
@@ -758,8 +1017,8 @@ print(wrap_plots(p1, p2, nrow = 1, guides = "collect") +
 desc <- dplyr::desc
 ## ================= Fig9b：左Normal(绿) 右KOA(红) =================
 ## Fig9b: 差异通路排序（核心图：看CSF/IGF/SPP1方向）
-## ★关键：levels改为 c("KOA","Normal") → Normal 堆在上层 → coord_flip后位于右侧？不对——
-## 实际规则：coord_flip 会把堆叠视觉翻转。为确保"左绿右红"，用 levels=c("KOA","Normal")：
+## ★堆叠方向：coord_flip 后先入层的组显示在右侧。这里把 KOA 设为第一水平，
+## 因而左图（Normal，绿）与右图（KOA，红）固定不随数据变化。
 ## ---------- 补建 df9b（Fig9b 输入） ----------
 get_flow <- function(cc) {
   P  <- cc@netP$prob                          # 三维数组：发送者×接收者×通路
@@ -784,7 +1043,8 @@ df9b <- inner_join(get_flow(cc_N) %>% rename(Normal = flow),
 
 ## 自检
 print(df9b %>% filter(grp == "KOA") %>% arrange(desc(rel)) %>% select(pathway, rel) %>% head(5))
-## 预期前5：LAMININ ~0.90, ANGPTL ~0.84, THBS ~0.80, TGFb ~0.76, FN1 ~0.76
+## 预期前 4（两组共有通路，按 KOA 相对信息流排序）：
+## LAMININ 0.91、PTPRM 0.88、ANGPTL 0.85、MIF 0.80（与投稿版 Figure 5B 及正文一致）
 
 ## 通路名颜色向量（对齐因子水平顺序）
 lab_df <- df9b %>% filter(grp == "Normal") %>% select(pathway, lab_col) %>%
@@ -807,14 +1067,27 @@ print(ggplot(df9b, aes(pathway, rel, fill = grp)) +
 })
 
 ## Fig9c: SASP相关通路气泡图
-sasp_pathways <- c("CSF","IGF","SPP1","TNF","IL6","MIF","BAFF","VISFATIN","TGFb")
-sasp_pathways <- sasp_pathways[sasp_pathways %in%
-  unique(c(cc_K@netP$pathways, cc_N@netP$pathways))]
-log_msg("SASP相关可用通路: ", paste(sasp_pathways, collapse = ", "))
+## The merged CellChat object can retain fewer pathways than the union of the
+## two individual objects (e.g. SPP1 may be present only in one disease).
+## Filter against merged.cc itself and isolate plotting errors so the rest of
+## the pipeline (TableS9b, pseudotime, coloc) is not aborted.
+sasp_candidates <- c("CSF","IGF","SPP1","TNF","IL6","MIF","BAFF","VISFATIN","TGFb")
+merged_pathways <- tryCatch(as.character(merged.cc@netP$pathways),
+                            error = function(e) character())
+sasp_pathways <- intersect(sasp_candidates, merged_pathways)
+log_msg("SASP相关可用通路（按merged.cc过滤）: ",
+        ifelse(length(sasp_pathways), paste(sasp_pathways, collapse = ", "), "无"))
 if (length(sasp_pathways) > 0) {
-  save_fig("Fig9c_CC_sasp_bubble", 9, 6, {
-  print(netVisual_bubble(merged.cc, signaling = sasp_pathways,
-                         comparison = c(1,2), angle.x = 45, remove.isolate = TRUE))
+  fig9c_ok <- tryCatch({
+    save_fig("Fig9c_CC_sasp_bubble", 9, 6, {
+      print(netVisual_bubble(merged.cc, signaling = sasp_pathways,
+                             comparison = c(1,2), angle.x = 45, remove.isolate = TRUE))
+    })
+    TRUE
+  }, error = function(e) {
+    log_msg("!! Fig9c skipped: ", e$message)
+    while (dev.cur() > 1) dev.off()
+    FALSE
   })
 }
 
@@ -835,40 +1108,55 @@ print(head(as.data.frame(sen_comm), 20))
 ## ==================================================================
 library(monocle3)
 
-## ---------- 第0步：读入tr_obj → 手动单层化 → 二次降采样 ----------
+## ---------- 第0步：读入tr_obj → 手动单层化 → 供体内均衡降采样 ----------
 tr_obj <- readRDS("output/tr_obj.rds")
 
 pd <- tr_obj@meta.data
 pd$celltype <- as.character(Idents(tr_obj))
 pd$disease  <- factor(pd$disease, levels = c("Normal","KOA"))
+stopifnot(all(c("donor_id", "disease") %in% colnames(pd)))
+
+## Capture disease-independent highly variable genes before removing the object.
+## Disease DEGs and prespecified disease markers must not define the trajectory.
+tr_hvg <- VariableFeatures(tr_obj)
+if (length(tr_hvg) < 100L)
+  stop("Fewer than 100 VariableFeatures in tr_obj; rerun FindVariableFeatures before trajectory analysis.")
 
 ## 稀疏合并data层（避开JoinLayers爆内存与Seurat v5多层报错）
 ly <- grep("^data", Layers(tr_obj, assay = "RNA"), value = TRUE)
 mats <- lapply(ly, function(l) GetAssayData(tr_obj, assay = "RNA", layer = l))
 common_genes <- Reduce(intersect, lapply(mats, rownames))
 expr <- do.call(cbind, lapply(mats, function(m) m[common_genes, , drop = FALSE]))
+stopifnot(all(colnames(expr) == rownames(pd)))
 rm(mats, tr_obj); gc()
 
-## 二次降采样：每 disease×亚群 ≤1500（总量~1.1万，DDRTree/UMAP可行）
+## Score SenMayo on the complete normalized expression matrix, not on a
+## trajectory-selected gene subset.  This score is descriptive and uses a
+## different scale from the AddModuleScore values in module 9.
+if (!exists("senmayo")) senmayo <- load_senmayo(root)
+sen_in_full <- intersect(senmayo, rownames(expr))
+if (length(sen_in_full) < 5L) stop("Too few SenMayo genes in the trajectory expression matrix")
+pd$SenMayo1 <- as.numeric(Matrix::colMeans(expr[sen_in_full, , drop = FALSE]))
+log_msg("轨迹SenMayo评分使用完整矩阵基因: ", length(sen_in_full), "/", length(senmayo))
+
+## 每个 donor×亚群最多1500个细胞；不按疾病配额，避免人为放大组间差异。
 set.seed(123)
 keep_cells <- pd %>%
   rownames_to_column("cell") %>%
-  group_by(disease, celltype) %>% slice_sample(n = 1500) %>% pull(cell)
-expr <- expr[, keep_cells]
-pd   <- pd[keep_cells, ]
+  group_by(donor_id, celltype) %>% slice_sample(n = 1500) %>% pull(cell)
+expr <- expr[, keep_cells, drop = FALSE]
+pd   <- pd[keep_cells, , drop = FALSE]
 stopifnot(all(colnames(expr) == rownames(pd)))
 rm(keep_cells); gc()
 log_msg("轨迹输入: ", nrow(expr), "基因 × ", ncol(expr), "细胞")
-print(table(pd$celltype, pd$disease))
+print(table(pd$donor_id, pd$celltype))
 
-## ---------- 第1步：基因子集 + 构建CDS ----------
-tr_gene_pool <- c(deg_sc$gene[1:3000],
-                  c("FRZB","SOX9","COL2A1","COMP","ACAN","MMP13","ADAMTS5",
-                    "COL10A1","RUNX2","MMP3","NOS2","TNFAIP6","PTGES","CHI3L1","CILP","IBSP"))
-tr_genes_use <- intersect(unique(tr_gene_pool), rownames(expr))
-expr_tr <- expr[tr_genes_use, ]
+## ---------- 第1步：疾病无关高变基因 + 构建CDS ----------
+tr_genes_use <- intersect(unique(tr_hvg), rownames(expr))
+if (length(tr_genes_use) < 100L) stop("Too few highly variable genes for trajectory analysis")
+expr_tr <- expr[tr_genes_use, , drop = FALSE]
 rm(expr); gc()
-log_msg("轨迹基因子集: ", nrow(expr_tr), "基因")
+log_msg("轨迹基因子集（仅高变基因）: ", nrow(expr_tr), "基因")
 
 cds <- new_cell_data_set(expression_data = expr_tr,
                          cell_metadata = pd,
@@ -884,37 +1172,26 @@ cds <- reduce_dimension(cds, reduction_method = "UMAP", verbose = TRUE)
 cds <- cluster_cells(cds, reduction_method = "UMAP")
 cds <- learn_graph(cds, use_partition = FALSE)
 
-## 命令行指定根：Normal侧HomC（稳态起点，可复现）
-root_cells <- colnames(cds)[colData(cds)$celltype == "HomC" &
-                            colData(cds)$disease == "Normal"][1:20]
+## 正常HomC仅定义描述性排序起点；不代表真实分化方向或衰老进程。
+root_cells <- head(colnames(cds)[colData(cds)$celltype == "HomC" &
+                                 colData(cds)$disease == "Normal"], 20)
+if (!length(root_cells)) stop("No Normal HomC cells available as trajectory root")
 cds <- order_cells(cds, root_cells = root_cells)
 
-## ★pseudotime双保险提取（此版本存principal_graph_aux而非colData）
 if (!"pseudotime" %in% names(colData(cds)))
   colData(cds)$pseudotime <- cds@principal_graph_aux$UMAP$pseudotime
-
-## ★SenMayo评分直接在cds上计算（tr_obj无此列；基因集均值与Fig6尺度不同，
-##   仅用于轨迹内相关性，正文数字仍以模块9的AddModuleScore为准）
-if (!exists("senmayo"))
-  senmayo <- load_senmayo(root)
-sen_in <- intersect(senmayo, rownames(cds))
-log_msg("SenMayo基因落在轨迹子集: ", length(sen_in), "/", length(senmayo))
-colData(cds)$SenMayo1 <- as.numeric(Matrix::colMeans(assay(cds[sen_in, ], "counts")))
-
-stopifnot(all(c("celltype","disease","SenMayo1","pseudotime") %in% names(colData(cds))),
-          !any(is.na(colData(cds)$pseudotime)),
-          !any(is.na(colData(cds)$SenMayo1)))
+stopifnot(all(c("celltype","disease","donor_id","SenMayo1","pseudotime") %in%
+                names(colData(cds))))
 save(cds, file = "output/monocle3_cds.RData")
-log_msg("Monocle3轨迹构建完成")
+log_msg("Monocle3描述性轨迹构建完成")
 
 ## ---------- 第3步：出图 ----------
-## Fig10a: plot_cells（★参数名 color_cells_by；关掉分组标签避免报错）
 save_fig("Fig10a_trajectory", 14, 4.5, {
 print(wrap_plots(
   monocle3::plot_cells(cds, color_cells_by = "celltype",
                        label_cell_groups = FALSE, cell_size = 0.5) +
     scale_color_manual(values = c("FC"="#4DBBD5","HomC"="#00A087","preHTC"="#E64B35",
-                                  "EffC"="#F39B7F","RegC"="#B09C85")),  # ★v7.4-审稿意见2
+                                  "EffC"="#F39B7F","RegC"="#B09C85")),
   monocle3::plot_cells(cds, color_cells_by = "disease", cell_size = 0.5,
                        label_cell_groups = FALSE) +
     scale_color_manual(values = c("Normal"="#00A087","KOA"="#E64B35")),
@@ -923,63 +1200,82 @@ print(wrap_plots(
   ncol = 3))
 })
 
-## Fig10b: 手动ggplot（plot_genes_in_pseudotime无color_by参数，弃用）
-tr_genes <- c("FRZB","SOX9","COL2A1","COMP","MMP13","ADAMTS5","COL10A1","RUNX2")
-tr_genes <- tr_genes[tr_genes %in% rownames(cds)]
-em <- as.matrix(assay(cds[tr_genes, ], "counts"))
-gg <- do.call(rbind, lapply(tr_genes, function(g) {
-  data.frame(gene = g, pseudotime = colData(cds)$pseudotime,
-             expr = as.numeric(em[g, ]),
-             disease = factor(colData(cds)$disease, levels = c("Normal","KOA")))
-}))
-save_fig("Fig10b_trajectory_genes", 11, 6, {
-print(ggplot(gg, aes(pseudotime, expr, color = disease)) +
-      geom_point(size = .4, alpha = .3) +
-      geom_smooth(method = "loess", se = FALSE) +
-      facet_wrap(~gene, scales = "free_y", ncol = 4) +
-      scale_color_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
-      labs(x = "Pseudotime", y = "Expression", color = NULL) +
-      theme(legend.position = "top"))
-})
+## Fig10b：仅绘制高变基因中实际存在的展示基因；空交集时明确跳过。
+tr_genes <- intersect(c("FRZB","SOX9","COL2A1","COMP","MMP13","ADAMTS5",
+                        "COL10A1","RUNX2"), rownames(cds))
+if (length(tr_genes)) {
+  em <- as.matrix(assay(cds[tr_genes, , drop = FALSE], "counts"))
+  gg <- do.call(rbind, lapply(tr_genes, function(g) {
+    data.frame(gene = g, pseudotime = colData(cds)$pseudotime,
+               expr = as.numeric(em[g, ]),
+               disease = factor(colData(cds)$disease, levels = c("Normal","KOA")))
+  }))
+  gg <- gg[is.finite(gg$pseudotime), , drop = FALSE]
+  save_fig("Fig10b_trajectory_genes", 11, 6, {
+  print(ggplot(gg, aes(pseudotime, expr, color = disease)) +
+        geom_point(size = .4, alpha = .3) +
+        geom_smooth(method = "loess", se = FALSE) +
+        facet_wrap(~gene, scales = "free_y", ncol = 4) +
+        scale_color_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
+        labs(x = "Pseudotime", y = "Expression", color = NULL) +
+        theme(legend.position = "top"))
+  })
+} else {
+  log_msg("Fig10b skipped: none of the display genes occur among trajectory HVGs")
+}
 
-## ---------- 第4步：核心统计 ----------
+## ---------- 第4步：组内及逐供体相关，均为描述性轨迹关联 ----------
 pt <- data.frame(pseudotime = colData(cds)$pseudotime,
                  disease    = factor(colData(cds)$disease, levels = c("Normal","KOA")),
                  celltype   = colData(cds)$celltype,
+                 donor_id   = colData(cds)$donor_id,
                  senmayo    = colData(cds)$SenMayo1)
+pt <- pt[is.finite(pt$pseudotime) & is.finite(pt$senmayo), , drop = FALSE]
 write.csv(pt, "output/tables/TableS10_pseudotime.csv", row.names = FALSE)
 
-## 亚群内比较（消除构成混杂——审稿人必问，方法学要点）
 pt_summary <- pt %>%
-  filter(celltype %in% c("FC","preHTC")) %>%
   group_by(celltype, disease) %>%
-  summarise(median_pt = median(pseudotime, na.rm = TRUE),
-            mean_senmayo = mean(senmayo, na.rm = TRUE), n = n(), .groups = "drop")
+  summarise(median_pt = median(pseudotime), mean_senmayo = mean(senmayo),
+            n_cells = n(), n_donors = n_distinct(donor_id), .groups = "drop")
 print(as.data.frame(pt_summary))
 write.csv(pt_summary, "output/tables/TableS10b_pseudotime_by_subtype.csv", row.names = FALSE)
 
-pt_test <- wilcox.test(pseudotime ~ disease, data = pt %>% filter(celltype == "preHTC"))
-pt_cor  <- cor.test(pt$pseudotime, pt$senmayo, method = "spearman")
-log_msg("preHTC内拟时序 wilcox p = ", signif(pt_test$p.value, 3),
-        "；拟时序×SenMayo rho = ", round(unname(pt_cor$estimate), 2),
-        " (p = ", signif(pt_cor$p.value, 3), ")")
+safe_spearman <- function(d) {
+  d <- d[is.finite(d$pseudotime) & is.finite(d$senmayo), , drop = FALSE]
+  if (nrow(d) < 3L || sd(d$pseudotime) == 0 || sd(d$senmayo) == 0)
+    return(data.frame(n = nrow(d), rho = NA_real_, P = NA_real_))
+  ct <- suppressWarnings(cor.test(d$pseudotime, d$senmayo, method = "spearman"))
+  data.frame(n = nrow(d), rho = unname(ct$estimate), P = ct$p.value)
+}
+pt_cor <- pt %>% group_by(disease) %>% group_modify(~ safe_spearman(.x)) %>% ungroup() %>%
+  mutate(scope = "within_group_cell_level_descriptive", .before = 1)
+pt_donor_cor <- pt %>% group_by(donor_id, disease) %>%
+  group_modify(~ safe_spearman(.x)) %>% ungroup() %>%
+  mutate(scope = "within_donor_cell_level_descriptive", .before = 1)
+write.csv(pt_cor, "output/tables/TableS10c_pseudotime_SenMayo_within_group.csv", row.names = FALSE)
+write.csv(pt_donor_cor, "output/tables/TableS10d_pseudotime_SenMayo_per_donor.csv", row.names = FALSE)
+log_msg("拟时序×SenMayo仅报告疾病组内及逐供体相关；不作疾病组间细胞级显著性检验")
 
+cor_label <- pt_cor %>%
+  transmute(disease, label = sprintf("rho = %.2f", rho))
 save_fig("Fig10c_pseudotime_density", 11, 4.5, {
 print(wrap_plots(
   ggplot(pt, aes(pseudotime, fill = disease)) +
     geom_density(alpha = .6) +
     scale_fill_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
-    labs(title = "Pseudotime by disease", x = "Pseudotime", y = "Density", fill = NULL),
+    labs(title = "Descriptive pseudotime distribution", x = "Pseudotime", y = "Density", fill = NULL),
   ggplot(pt, aes(pseudotime, senmayo, color = disease)) +
-    geom_point(size = .6, alpha = .4) + geom_smooth(method = "loess") +
+    geom_point(size = .6, alpha = .25) + geom_smooth(method = "loess") +
+    geom_text(data = cor_label, aes(x = -Inf, y = Inf, label = label),
+              hjust = -0.1, vjust = 1.3, inherit.aes = FALSE, size = 3.5) +
+    facet_wrap(~disease) +
     scale_color_manual(values = c("Normal"="#00A087","KOA"="#E64B35")) +
-    labs(title = paste0("SenMayo along pseudotime | rho = ",
-                        round(unname(pt_cor$estimate), 2)),
+    labs(title = "Within-group trajectory association (descriptive)",
          x = "Pseudotime", y = "SenMayo score", color = NULL),
   ncol = 2))
 })
 
-save(pt, pt_summary, pt_test, pt_cor, file = "output/pseudotime_results.RData")
+save(pt, pt_summary, pt_cor, pt_donor_cor, file = "output/pseudotime_results.RData")
 
 
 ## ==================================================================
@@ -1097,25 +1393,48 @@ print(gseaplot2(gsea_sen, geneSetID = 1,
 file.size("output/figures/Fig7_GSEA_SenMayo_curve.pdf")
 
 
-##跨数据集复现散点图
-## ★v7.4-审稿意见3：补Spearman ρ
-rho_8 <- cor.test(cross_valid$sc_lfc, cross_valid$lfc_104782, method = "spearman")
-log_msg("Fig8 Spearman rho = ", round(unname(rho_8$estimate), 2),
-        " (p = ", signif(rho_8$p.value, 2), ")")
+## 跨队列效应方向：同时展示条件筛选子集与全部共同基因。
+## 双显著子集只描述严重度相关一致性，不是独立OA验证或固定“验证率”。
+cross_correlation <- function(d, scope) {
+  d <- d[is.finite(d$sc_lfc) & is.finite(d$lfc_104782), , drop = FALSE]
+  if (nrow(d) < 3L || sd(d$sc_lfc) == 0 || sd(d$lfc_104782) == 0)
+    return(data.frame(scope = scope, n = nrow(d), rho = NA_real_, P = NA_real_,
+                      direction_consistent = NA_integer_, direction_total = NA_integer_,
+                      direction_pct = NA_real_))
+  ct <- suppressWarnings(cor.test(d$sc_lfc, d$lfc_104782, method = "spearman"))
+  data.frame(scope = scope, n = nrow(d), rho = unname(ct$estimate), P = ct$p.value,
+             direction_consistent = sum(d$direction_consistent, na.rm = TRUE),
+             direction_total = sum(!is.na(d$direction_consistent)),
+             direction_pct = 100 * mean(d$direction_consistent, na.rm = TRUE))
+}
+cross_cor <- bind_rows(
+  cross_correlation(cross_valid, "genes_significant_in_both_conditional_subset"),
+  cross_correlation(cross_all, "all_common_genes_unfiltered"))
+write.csv(cross_cor, "output/tables/Table4c_cross_cohort_correlations.csv", row.names = FALSE)
+rho_8 <- cross_cor$rho[cross_cor$scope == "genes_significant_in_both_conditional_subset"]
+rho_8_all <- cross_cor$rho[cross_cor$scope == "all_common_genes_unfiltered"]
+log_msg("Fig8双显著子集rho=", round(rho_8, 2), "；全部共同基因rho=", round(rho_8_all, 2))
+
+scatter_cross <- function(d, rho, title) {
+  ggplot(d, aes(sc_lfc, lfc_104782, color = direction_consistent)) +
+    geom_point(size = 1.6, alpha = 0.65) +
+    geom_abline(slope = 1, intercept = 0, linetype = 2, color = "grey40") +
+    geom_hline(yintercept = 0, color = "grey80") + geom_vline(xintercept = 0, color = "grey80") +
+    scale_color_manual(values = c("TRUE"="#E64B35","FALSE"="grey70"),
+                       labels = c("TRUE"="Consistent","FALSE"="Discordant")) +
+    labs(x = "Shrunken disease log2FC (GSE169454)",
+         y = "Shrunken severity log2FC (GSE104782)", color = NULL,
+         title = paste0(title, " (n = ", nrow(d), ")"),
+         subtitle = paste0("direction consistency = ",
+                           round(mean(d$direction_consistent, na.rm = TRUE) * 100, 1), "%",
+                           ", Spearman rho = ", round(rho, 2)))
+}
 save_fig("Fig8_replication_scatter", 6, 5.5, {
-print(ggplot(cross_valid, aes(sc_lfc, lfc_104782, color = direction_consistent)) +
-      geom_point(size = 2, alpha = 0.7) +
-      geom_abline(slope = 1, intercept = 0, linetype = 2, color = "grey40") +
-      geom_hline(yintercept = 0, color = "grey80") + geom_vline(xintercept = 0, color = "grey80") +
-      scale_color_manual(values = c("TRUE"="#E64B35","FALSE"="grey70"),
-                         labels = c("TRUE"="Consistent","FALSE"="Discordant")) +
-      labs(x = "scRNA disease log2FC (GSE169454)",
-     y = "Paired severity log2FC (GSE104782)",
-     color = NULL,
-     title = paste0("Cross-dataset replication (n = ", nrow(cross_valid), ")"),
-     subtitle = paste0("direction consistency = ",
-                       round(mean(cross_valid$direction_consistent)*100, 1), "%",
-                       ", Spearman rho = ", round(unname(rho_8$estimate), 2))))
+  print(scatter_cross(cross_valid, rho_8,
+        "Severity-related consistency in genes significant in both comparisons"))
+})
+save_fig("Fig8b_cross_cohort_all_common_genes", 6, 5.5, {
+  print(scatter_cross(cross_all, rho_8_all, "All common genes (unfiltered)"))
 })
 
 #GO 富集条形图（补充材料）
@@ -1137,8 +1456,11 @@ file.size("output/figures/FigS9_GO_barplot.pdf")   # 验证非0
 
 
 ## ---------------- 12. 结束：关键对象存档（供画图/写作会话直接加载） ----------------
-save(res_dis, deg_sc, dds, high_conf, cross_valid, gsea_sen, sen_by_donor, coloc_results,
-     sen_test, auc_val, med_diff, ego_up, ego_dn, pd_expr, E_f,
+save(res_dis, res_dis_df, deg_sc, dds, exploratory_candidates,
+     cross_valid, cross_all, cross_cor, gsea_sen, null_out,
+     sen_by_donor, sen_by_subtype_donor, loo_sen, sen_test, auc_obj, med_eff,
+     pt, pt_summary, pt_cor, pt_donor_cor, coloc_results,
+     ego_up, ego_dn, pd_expr, E_f,
      file = "output/key_results.RData")
 log_msg("key_results.RData 已保存")
-log_msg("========== 流程结束 (v7.6) ==========")
+log_msg("========== 流程结束 (v8.1, post-review revision with LFC direction checks) ==========")

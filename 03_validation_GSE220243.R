@@ -1,36 +1,26 @@
 #!/usr/bin/env Rscript
 ## =====================================================================
 ## 03_validation_GSE220243.R
-## Independent-cohort validation: is the SenMayo senescence program
-## enriched in fibrocartilage (FC) and effector (EffC)-like chondrocytes?
+## Independent-cohort assessment of OA-associated SenMayo/SASP-like and
+## matrix-remodeling scores in GSE220243.  This is not a test of bona fide
+## senescence, and a positive cell-level P value cannot override a donor-level result.
 ##
-## Context
-##   In the discovery cohort (GSE169454; 56,215 chondrocytes, 3 normal /
-##   4 KOA donors) SenMayo module scores were highest in FC and the
-##   OA-specific EffC compartment.  This script tests the same hypothesis
-##   in an independent single-cell cohort, GSE220243, analysed in
-##   Kim Y, Jung G, Han S. CARTILAGE 2026, doi:10.1177/19476035261481078
-##   (72,616 chondrocytes from 11 samples: 6 normal, 5 OA).
+## Revision design
+##   * Primary: donor-level OA-vs-Normal SenMayo contrast, with exact two-sided
+##     Wilcoxon, median difference, safe median ratio and bootstrap AUC CI.
+##   * Secondary: GO cellular senescence module, donor x cell-type summaries,
+##     equal-cell-per-donor sensitivity, and an age-adjusted model if age exists.
+##   * Descriptive only: cluster correlations and cell-level FC/EffC enrichment;
+##     cells and clusters are not biological replicates.
+##   * Direction consistency and statistical significance are reported separately;
+##     the script never assigns an automatic 'validated' label.
+##   * Donor numbers are derived from the actual object metadata and written to
+##     GSE220243_donor_scores.csv; no sample count is hard-coded here.
 ##
-## Design
-##   Because the public object may or may not carry the authors' cell-type
-##   labels, the primary tests are annotation-free:
-##     (i)   cluster-level: Spearman correlation between mean SenMayo
-##           score and mean FC-module score (and mean EffC-module score)
-##           across clusters;
-##     (ii)  cell-level (descriptive; cells within a donor are not
-##           independent): one-sided Wilcoxon comparing SenMayo scores in
-##           FC-like vs non-FC-like cells, and EffC-like vs non-EffC-like
-##           cells, where "FC-like" = top tertile of the FC module score
-##           and "EffC-like" = top tertile of the EffC module score.
-##   If a cell-type / condition annotation is present (see --help), the
-##   script additionally reports the label-based test and, if OA/normal
-##   is available, the donor-level disease contrast (median fold change
-##   and AUC), mirroring the discovery-cohort statistics.
-##
-##   FC module  : COL1A1, COL1A2          (manuscript FC markers)
-##   EffC module: ADAMTS5, CASP3          (manuscript EffC markers)
+##   FC module  : COL1A1, COL1A2
+##   EffC module: ADAMTS5, CASP3
 ##   SenMayo    : 125-gene human set (Saul et al. 2022; data/ref/)
+##   GO set     : GO:0090398 cellular senescence (data/ref/)
 ##
 ## Usage
 ##   Rscript scripts/03_validation_GSE220243.R [data_dir]
@@ -54,8 +44,12 @@
 ## Outputs (created under the repo root)
 ##   output/GSE220243/GSE220243_validation_stats.csv
 ##   output/GSE220243/GSE220243_senmayo_by_cluster.csv
-##   output/figures/GSE220243/FigS11_GSE220243_senmayo_umap.pdf      (if ggplot2)
-##   output/figures/GSE220243/FigS12_GSE220243_senmayo_fc_effc.pdf   (if ggplot2)
+##   output/GSE220243/GSE220243_donor_scores.csv
+##   output/GSE220243/GSE220243_donor_by_celltype_scores.csv (if annotated)
+##   output/GSE220243/GSE220243_age_adjusted_model.csv       (if age available)
+##   output/figures/GSE220243/FigS10_GSE220243_senmayo_umap.pdf
+##   output/figures/GSE220243/FigS11_GSE220243_senmayo_fc_effc.pdf
+##   output/figures/GSE220243/FigS12_GSE220243_donor_level_SenMayo.pdf
 ##   output/logs/validation_GSE220243_<timestamp>.log
 ## =====================================================================
 
@@ -63,9 +57,44 @@
 ## 0. Setup
 ## ---------------------------------------------------------------------
 args <- commandArgs(trailingOnly = TRUE)
-root <- normalizePath("../")
-if (!file.exists(file.path(root, "data", "ref"))) root <- getwd()
-source(file.path(root, "scripts", "00_utils.R"))
+## Prefer scripts/R/00_utils.R and retain scripts/00_utils.R as a
+## compatibility path.
+find_utils <- function() {
+  source_file <- NA_character_
+  for (fr in rev(sys.frames())) {
+    candidate <- tryCatch(fr[["ofile"]], error = function(e) NULL)
+    if (!is.null(candidate) && length(candidate) > 0L &&
+        !is.na(candidate[1]) && nzchar(candidate[1])) {
+      source_file <- as.character(candidate[1])
+      break
+    }
+  }
+  script_dir <- if (!is.na(source_file)) {
+    tryCatch(dirname(normalizePath(source_file, mustWork = FALSE)),
+             error = function(e) NA_character_)
+  } else NA_character_
+  starts <- c(script_dir, getwd(),
+              tryCatch(normalizePath("../", mustWork = FALSE), error = function(e) NA_character_),
+              tryCatch(normalizePath("../..", mustWork = FALSE), error = function(e) NA_character_))
+  starts <- starts[!is.na(starts) & nzchar(starts)]
+  for (s in unique(starts)) {
+    p <- tryCatch(normalizePath(s, mustWork = FALSE), error = function(e) NA_character_)
+    if (is.na(p) || !nzchar(p)) next
+    repeat {
+      for (d in c(p, file.path(p, "R"),
+                  file.path(p, "scripts", "R"), file.path(p, "scripts"))) {
+        f <- file.path(d, "00_utils.R")
+        if (file.exists(f)) return(normalizePath(f, mustWork = FALSE))
+      }
+      parent <- dirname(p)
+      if (identical(parent, p)) break
+      p <- parent
+    }
+  }
+  stop("Could not locate 00_utils.R near the sourced script. ",
+       "Keep 00_utils.R in the same scripts directory, scripts/R/, or scripts/.")
+}
+source(find_utils())
 root <- repo_root()
 
 data_dir <- if (length(args) >= 1L) args[1] else file.path(root, "data", "GSE220243")
@@ -219,132 +248,221 @@ load_obj <- RunUMAP(load_obj, reduction = reduc, dims = dims, verbose = FALSE)
 log_msg("Clusters found:", length(levels(Idents(load_obj))))
 
 ## ---------------------------------------------------------------------
-## 3. Module scores (SenMayo, FC, EffC)
+## 3. Module scores (SenMayo, second senescence set, FC, EffC)
 ## ---------------------------------------------------------------------
-mods <- list(senmayo = senmayo, fc = fc_markers, effc = effc_markers)
+go_senescence <- read_symbol_file(file.path(root, "data", "ref",
+                                            "go_cellular_senescence_099.txt"))
+mods <- list(senmayo = senmayo, go_senescence = go_senescence,
+             fc = fc_markers, effc = effc_markers)
 for (nm in names(mods)) {
   g <- mods[[nm]]
   present <- intersect(g, rownames(load_obj))
-  if (length(present) < length(g) * 0.5)
+  min_required <- if (nm %in% c("fc", "effc")) 1L else max(5L, floor(length(g) * 0.25))
+  if (length(present) < min_required)
     stop("Too few module genes present (", length(present), "/", length(g),
          " for ", nm, "); check feature naming.")
   load_obj <- AddModuleScore(load_obj, features = list(present),
-                             name = paste0("mod_", nm), ctrl = 100)
+                             name = paste0("mod_", nm), ctrl = 100, seed = 123)
+  log_msg("Module ", nm, ": ", length(present), "/", length(g), " genes present")
 }
-names <- c(SenMayo = "mod_senmayo1", FC = "mod_fc1", EffC = "mod_effc1")
+score_cols <- c(SenMayo = "mod_senmayo1", GO_senescence = "mod_go_senescence1",
+                FC = "mod_fc1", EffC = "mod_effc1")
 
 ## ---------------------------------------------------------------------
 ## 4. Statistics
 ## ---------------------------------------------------------------------
 stats <- list()
 md <- load_obj@meta.data
+md$.cell_id <- rownames(md)
 
-## 4.1 Cluster-level: SenMayo vs FC / EffC module scores -----------------
-cl_sum <- aggregate(cbind(SenMayo = md[[names["SenMayo"]]],
-                          FC = md[[names["FC"]]],
-                          EffC = md[[names["EffC"]]]),
+## 4.1 Cluster-level associations are descriptive, not donor-level evidence --
+cl_sum <- aggregate(cbind(SenMayo = md[[score_cols["SenMayo"]]],
+                          GO_senescence = md[[score_cols["GO_senescence"]]],
+                          FC = md[[score_cols["FC"]]],
+                          EffC = md[[score_cols["EffC"]]]),
                     by = list(cluster = as.character(Idents(load_obj))), FUN = mean)
-cor_fc   <- cor.test(cl_sum$SenMayo, cl_sum$FC,   method = "spearman")
-cor_effc <- cor.test(cl_sum$SenMayo, cl_sum$EffC, method = "spearman")
-stats$cluster_spearman_fc   <- with(cor_fc,   data.frame(metric = "SenMayo vs FC module (cluster means)",
-                                                          rho = round(estimate, 3), P = signif(p.value, 4)))
-stats$cluster_spearman_effc <- with(cor_effc, data.frame(metric = "SenMayo vs EffC module (cluster means)",
-                                                          rho = round(estimate, 3), P = signif(p.value, 4)))
+safe_cor <- function(x, y) {
+  keep <- is.finite(x) & is.finite(y)
+  if (sum(keep) < 3L || sd(x[keep]) == 0 || sd(y[keep]) == 0)
+    return(list(estimate = NA_real_, p.value = NA_real_))
+  suppressWarnings(cor.test(x[keep], y[keep], method = "spearman"))
+}
+cor_fc <- safe_cor(cl_sum$SenMayo, cl_sum$FC)
+cor_effc <- safe_cor(cl_sum$SenMayo, cl_sum$EffC)
+stats$cluster_spearman_fc <- data.frame(
+  metric = "SenMayo vs FC module (cluster means; descriptive)",
+  rho = unname(cor_fc$estimate), P = cor_fc$p.value,
+  inference_level = "cluster_descriptive_not_biological_replication")
+stats$cluster_spearman_effc <- data.frame(
+  metric = "SenMayo vs EffC module (cluster means; descriptive)",
+  rho = unname(cor_effc$estimate), P = cor_effc$p.value,
+  inference_level = "cluster_descriptive_not_biological_replication")
 
-## 4.2 Annotation-free cell-level enrichment (descriptive) --------------
-terc <- function(x) quantile(x, probs = 2/3, names = FALSE)
-fc_like   <- md[[names["FC"]]]   > terc(md[[names["FC"]]])
-effc_like <- md[[names["EffC"]]] > terc(md[[names["EffC"]]])
-w_fc   <- wilcox.test(md[[names["SenMayo"]]][fc_like],
-                      md[[names["SenMayo"]]][!fc_like], alternative = "greater")
-w_effc <- wilcox.test(md[[names["SenMayo"]]][effc_like],
-                      md[[names["SenMayo"]]][!effc_like], alternative = "greater")
-stats$fc_enrichment <- data.frame(
-  metric = "SenMayo in FC-like vs non-FC-like cells (top-tercile FC module; descriptive)",
-  n_fc_like = sum(fc_like), n_other = sum(!fc_like),
-  median_senmayo_fc_like = round(median(md[[names["SenMayo"]]][fc_like]), 4),
-  median_senmayo_other  = round(median(md[[names["SenMayo"]]][!fc_like]), 4),
-  fold_median = round(median(md[[names["SenMayo"]]][fc_like]) /
-                        max(median(md[[names["SenMayo"]]][!fc_like]), 1e-6), 3),
-  Wilcoxon_P_one_sided = signif(w_fc$p.value, 4))
-stats$effc_enrichment <- data.frame(
-  metric = "SenMayo in EffC-like vs non-EffC-like cells (top-tercile EffC module; descriptive)",
-  n_effc_like = sum(effc_like), n_other = sum(!effc_like),
-  median_senmayo_effc_like = round(median(md[[names["SenMayo"]]][effc_like]), 4),
-  median_senmayo_other     = round(median(md[[names["SenMayo"]]][!effc_like]), 4),
-  fold_median = round(median(md[[names["SenMayo"]]][effc_like]) /
-                        max(median(md[[names["SenMayo"]]][!effc_like]), 1e-6), 3),
-  Wilcoxon_P_one_sided = signif(w_effc$p.value, 4))
+## 4.2 Cell-level enrichment is visualization-only; cells are not replicates --
+terc <- function(x) quantile(x, probs = 2/3, names = FALSE, na.rm = TRUE)
+fc_like <- md[[score_cols["FC"]]] > terc(md[[score_cols["FC"]]])
+effc_like <- md[[score_cols["EffC"]]] > terc(md[[score_cols["EffC"]]])
+cell_descriptive <- function(mask, label) {
+  x <- md[[score_cols["SenMayo"]]][mask]
+  y <- md[[score_cols["SenMayo"]]][!mask]
+  w <- suppressWarnings(wilcox.test(x, y, alternative = "greater", exact = FALSE))
+  eff <- median_effect(x, y)
+  data.frame(metric = paste0(label, "; cell-level descriptive only"),
+             n_target = sum(mask), n_other = sum(!mask),
+             median_target = eff$median_x, median_other = eff$median_y,
+             median_difference = eff$median_difference,
+             median_ratio_if_both_positive = eff$median_ratio,
+             Wilcoxon_P_descriptive_not_biological_inference = w$p.value,
+             inference_level = "cell_descriptive_not_biological_replication")
+}
+stats$fc_enrichment <- cell_descriptive(fc_like, "SenMayo in top-tercile FC-like vs other cells")
+stats$effc_enrichment <- cell_descriptive(effc_like, "SenMayo in top-tercile EffC-like vs other cells")
 
-## 4.3 Label-based tests, if the object carries cell-type / condition -----
+## 4.3 Label-based cell summaries remain descriptive -------------------------
 type_col <- intersect(c("cell_type", "annotation", "cluster_name", "celltype", "subtype"),
                       colnames(md))
 cond_col <- intersect(c("condition", "disease", "group", "status", "diagnosis"),
                       colnames(md))
 if (length(type_col)) {
-  lab <- md[[type_col[1]]]
-  fc_lab   <- grepl("FC|fibrocart", lab, ignore.case = TRUE)
+  lab <- as.character(md[[type_col[1]]])
+  fc_lab <- grepl("FC|fibrocart", lab, ignore.case = TRUE)
   effc_lab <- grepl("EffC|effector", lab, ignore.case = TRUE)
-  if (any(fc_lab)) {
-    w <- wilcox.test(md[[names["SenMayo"]]][fc_lab],
-                     md[[names["SenMayo"]]][!fc_lab], alternative = "greater")
-    stats$label_fc <- data.frame(
-      metric = paste0("SenMayo in cells annotated ", type_col[1], " as FC vs others"),
-      n_fc = sum(fc_lab), n_other = sum(!fc_lab),
-      median_senmayo_fc = round(median(md[[names["SenMayo"]]][fc_lab]), 4),
-      median_senmayo_other = round(median(md[[names["SenMayo"]]][!fc_lab]), 4),
-      Wilcoxon_P_one_sided = signif(w$p.value, 4))
-  } else log_msg("Annotation column '", type_col[1], "' found but no FC-like labels; skipped")
-  if (any(effc_lab)) {
-    w <- wilcox.test(md[[names["SenMayo"]]][effc_lab],
-                     md[[names["SenMayo"]]][!effc_lab], alternative = "greater")
-    stats$label_effc <- data.frame(
-      metric = paste0("SenMayo in cells annotated ", type_col[1], " as EffC vs others"),
-      n_effc = sum(effc_lab), n_other = sum(!effc_lab),
-      median_senmayo_effc = round(median(md[[names["SenMayo"]]][effc_lab]), 4),
-      median_senmayo_other = round(median(md[[names["SenMayo"]]][!effc_lab]), 4),
-      Wilcoxon_P_one_sided = signif(w$p.value, 4))
-  } else log_msg("Annotation column '", type_col[1], "' found but no EffC-like labels; skipped")
+  if (any(fc_lab)) stats$label_fc <- cell_descriptive(fc_lab, "SenMayo in annotated FC vs other cells")
+  else log_msg("Annotation column found but no FC-like labels; descriptive FC test skipped")
+  if (any(effc_lab)) stats$label_effc <- cell_descriptive(effc_lab, "SenMayo in annotated EffC vs other cells")
+  else log_msg("Annotation column found but no EffC-like labels; descriptive EffC test skipped")
 }
 
-## 4.4 Disease contrast (OA vs normal), if a condition column exists ------
-if (length(cond_col)) {
-  grp <- md[[cond_col[1]]]
-  oa   <- grepl("oa|osteoarthrit", grp, ignore.case = TRUE)
-  nrm  <- grepl("normal|control|healthy|non", grp, ignore.case = TRUE)
-  if (any(oa) && any(nrm)) {
-    donor_col2 <- intersect(c("donor_id", "donor", "sample", "orig.ident"), colnames(md))
-    if (length(donor_col2)) {
-      per_donor <- aggregate(md[[names["SenMayo"]]],
-                             by = list(donor = md[[donor_col2[1]]],
-                                       group = ifelse(oa, "OA", ifelse(nrm, "Normal", "other"))),
-                             FUN = mean)
-      per_donor <- per_donor[per_donor$group %in% c("OA", "Normal"), ]
-      if (length(unique(per_donor$group)) == 2 && nrow(per_donor) >= 4) {
-        a <- per_donor$x[per_donor$group == "OA"]
-        b <- per_donor$x[per_donor$group == "Normal"]
-        auc <- tryCatch(suppressWarnings(
-          if (requireNamespace("pROC", quietly = TRUE)) {
-            as.numeric(pROC::auc(pROC::roc(response = c(rep(1, length(a)), rep(0, length(b))),
-                                           predictor = c(a, b))))
-          } else {
-            n1 <- length(a); n2 <- length(b)
-            sum(outer(a, b, function(x, y) as.numeric(x > y))) / (n1 * n2)
-          }), error = function(e) NA)
-        w <- suppressWarnings(wilcox.test(a, b))
-        stats$disease_contrast <- data.frame(
-          metric = paste0("Donor-level mean SenMayo, OA vs Normal (", cond_col[1], ")"),
-          n_oa = length(a), n_normal = length(b),
-          median_oa = round(median(a), 4), median_normal = round(median(b), 4),
-          fold_median = round(median(a) / max(median(b), 1e-6), 3),
-          AUC = round(auc, 3),
-          Wilcoxon_P_two_sided = signif(w$p.value, 4))
-      } else log_msg("Disease column found but <2 groups or <4 donors; contrast skipped")
-    } else log_msg("Disease column found but no donor column; contrast skipped")
-  } else log_msg("Disease column '", cond_col[1], "' found but no OA/Normal values; contrast skipped")
-} else log_msg("No condition/disease column detected; disease contrast skipped")
+## 4.4 Primary donor-level OA-vs-Normal contrast -----------------------------
+per_donor <- NULL
+age_model_out <- NULL
+donor_col2 <- intersect(c("donor_id", "donor", "sample", "orig.ident"), colnames(md))
 
-## 4.5 Assemble output ----------------------------------------------------
+donor_contrast_row <- function(d, score_col, metric, role) {
+  a <- d[[score_col]][d$group == "OA"]
+  b <- d[[score_col]][d$group == "Normal"]
+  a <- a[is.finite(a)]; b <- b[is.finite(b)]
+  if (!length(a) || !length(b)) return(NULL)
+  w <- exact_wilcox(a, b, paired = FALSE)
+  auc <- donor_auc(c(a, b), c(rep("OA", length(a)), rep("Normal", length(b))),
+                   positive = "OA", B = 2000L, seed = 123L)
+  eff <- median_effect(a, b)
+  data.frame(metric = metric, analysis_role = role,
+             n_oa = length(a), n_normal = length(b),
+             median_oa = eff$median_x, median_normal = eff$median_y,
+             median_difference_OA_minus_Normal = eff$median_difference,
+             median_ratio_if_both_positive = eff$median_ratio,
+             AUC = auc$estimate, AUC_CI_low = auc$ci_low, AUC_CI_high = auc$ci_high,
+             exact_Wilcoxon_P_two_sided = w$p.value,
+             direction_consistent_with_discovery = eff$median_difference > 0,
+             inference_level = "donor_biological_replicate",
+             interpretation = "direction_and_P_reported_separately_no_automatic_validation_claim")
+}
+
+if (length(cond_col) && length(donor_col2)) {
+  grp <- as.character(md[[cond_col[1]]])
+  oa <- grepl("oa|osteoarthrit", grp, ignore.case = TRUE)
+  nrm <- grepl("normal|control|healthy|non", grp, ignore.case = TRUE)
+  md$.group <- ifelse(oa, "OA", ifelse(nrm, "Normal", NA_character_))
+  use <- !is.na(md$.group) & !is.na(md[[donor_col2[1]]])
+  if (any(md$.group == "OA", na.rm = TRUE) && any(md$.group == "Normal", na.rm = TRUE)) {
+    per_donor <- aggregate(
+      cbind(SenMayo = md[[score_cols["SenMayo"]]],
+            GO_senescence = md[[score_cols["GO_senescence"]]]),
+      by = list(donor = md[[donor_col2[1]]], group = md$.group), FUN = mean, na.rm = TRUE)
+    per_donor <- per_donor[per_donor$group %in% c("OA", "Normal"), , drop = FALSE]
+    n_cells <- table(md[[donor_col2[1]]][use])
+    per_donor$n_cells <- as.integer(n_cells[per_donor$donor])
+    ## Diagnostic columns (donor_column / condition_column) were removed before
+    ## submission: they are metadata provenance, not measurements, and must not
+    ## appear in a supplementary data table. The provenance is logged instead.
+    write.csv(per_donor, file.path(root, "output", "GSE220243",
+                                   "GSE220243_donor_scores.csv"), row.names = FALSE)
+    log_msg("Actual donor counts from object metadata: OA=", sum(per_donor$group == "OA"),
+            ", Normal=", sum(per_donor$group == "Normal"),
+            "; source columns=", donor_col2[1], "/", cond_col[1])
+
+    stats$disease_contrast <- donor_contrast_row(
+      per_donor, "SenMayo", "Donor-level mean SenMayo, OA vs Normal", "primary_validation_test")
+    stats$go_disease_contrast <- donor_contrast_row(
+      per_donor, "GO_senescence", "Donor-level mean GO cellular senescence, OA vs Normal",
+      "secondary_gene_set_sensitivity")
+
+    ## Equal-cell-per-donor sensitivity prevents uneven capture depth/cell yield
+    ## from determining the donor mean.  All eligible donors are retained.
+    donor_ids <- unique(as.character(md[[donor_col2[1]]][use]))
+    donor_cells <- lapply(donor_ids, function(d) md$.cell_id[use & md[[donor_col2[1]]] == d])
+    names(donor_cells) <- donor_ids
+    min_cells <- min(lengths(donor_cells))
+    if (min_cells >= 20L) {
+      set.seed(123)
+      balanced_ids <- unlist(lapply(donor_cells, function(ii) sample(ii, min_cells)), use.names = FALSE)
+      bm <- md[balanced_ids, , drop = FALSE]
+      balanced <- aggregate(
+        cbind(SenMayo = bm[[score_cols["SenMayo"]]],
+              GO_senescence = bm[[score_cols["GO_senescence"]]]),
+        by = list(donor = bm[[donor_col2[1]]], group = bm$.group), FUN = mean)
+      stats$disease_contrast_equal_cells <- donor_contrast_row(
+        balanced, "SenMayo",
+        paste0("Donor-level SenMayo after equal-cell sampling (", min_cells, " cells/donor)"),
+        "sensitivity_equal_cells_per_donor")
+    } else {
+      log_msg("Equal-cell sensitivity skipped: smallest donor has fewer than 20 cells")
+    }
+
+    ## Donor x cell-type scores allow inspection without treating cells as n.
+    if (length(type_col)) {
+      donor_subtype <- aggregate(
+        cbind(SenMayo = md[[score_cols["SenMayo"]]],
+              GO_senescence = md[[score_cols["GO_senescence"]]]),
+        by = list(donor = md[[donor_col2[1]]], group = md$.group,
+                  celltype = md[[type_col[1]]]), FUN = mean, na.rm = TRUE)
+      donor_subtype <- donor_subtype[donor_subtype$group %in% c("OA", "Normal"), , drop = FALSE]
+      write.csv(donor_subtype, file.path(root, "output", "GSE220243",
+                                         "GSE220243_donor_by_celltype_scores.csv"), row.names = FALSE)
+    }
+
+    ## Optional age-adjusted exploratory model.  Absence of age metadata is
+    ## reported explicitly and cannot be used to claim that confounding is resolved.
+    age_col <- intersect(c("age", "age_years", "age_yr", "donor_age"), colnames(md))
+    if (length(age_col)) {
+      age_values <- suppressWarnings(as.numeric(md[[age_col[1]]]))
+      age_by_donor <- aggregate(age_values, by = list(donor = md[[donor_col2[1]]]),
+                                FUN = function(z) mean(z[is.finite(z)], na.rm = TRUE))
+      names(age_by_donor)[2] <- "age"
+      model_df <- per_donor
+      model_df$age <- age_by_donor$age[match(model_df$donor, age_by_donor$donor)]
+      model_df <- model_df[is.finite(model_df$age) & is.finite(model_df$SenMayo), , drop = FALSE]
+      model_df$group <- factor(model_df$group, levels = c("Normal", "OA"))
+      if (nrow(model_df) >= 5L && length(unique(model_df$group)) == 2L) {
+        fit_age <- lm(SenMayo ~ group + age, data = model_df)
+        coef_table <- summary(fit_age)$coefficients
+        term <- intersect(c("groupOA", "group_OA"), rownames(coef_table))[1]
+        if (!is.na(term)) {
+          age_model_out <- data.frame(
+            metric = "Exploratory donor-level SenMayo ~ OA/Normal + age",
+            term = term, estimate = coef_table[term, "Estimate"],
+            SE = coef_table[term, "Std. Error"], P = coef_table[term, "Pr(>|t|)"],
+            n_donors = nrow(model_df), residual_df = df.residual(fit_age),
+            interpretation = "exploratory_small_sample_adjustment_not_causal")
+          write.csv(age_model_out, file.path(root, "output", "GSE220243",
+                                             "GSE220243_age_adjusted_model.csv"), row.names = FALSE)
+        }
+      } else {
+        log_msg("Age column found but too few complete donors for an adjusted model")
+      }
+    } else {
+      log_msg("No donor age column detected; age confounding cannot be evaluated in GSE220243")
+    }
+  } else {
+    log_msg("Condition column found but OA/Normal values could not be harmonized")
+  }
+} else {
+  log_msg("Primary donor-level disease contrast skipped: condition and/or donor column absent")
+}
+
+## 4.5 Assemble output; no automatic 'validated' label ------------------------
+stats <- stats[!vapply(stats, is.null, logical(1))]
 out <- rbind_fill(stats)
 out <- cbind(data.frame(analysis = "GSE220243", stringsAsFactors = FALSE), out)
 print(out)
@@ -355,7 +473,7 @@ cl_sum_out <- cbind(data.frame(analysis = "GSE220243", stringsAsFactors = FALSE)
 write.csv(cl_sum_out,
           file.path(root, "output", "GSE220243", "GSE220243_senmayo_by_cluster.csv"),
           row.names = FALSE)
-log_msg("Statistics written to output/GSE220243/")
+log_msg("Statistics written; donor-level disease contrast is primary, cell/cluster tests descriptive")
 
 ## ---------------------------------------------------------------------
 ## 5. Optional figures (ggplot2; no patchwork required)
@@ -366,9 +484,9 @@ if (requireNamespace("ggplot2", quietly = TRUE)) {
   ## UMAP embedding column names vary across Seurat versions (UMAP_1 vs
   ## umap_1, etc.); normalise the first two columns before plotting.
   names(um)[seq_len(min(2, ncol(um)))] <- c("UMAP_1", "UMAP_2")
-  um$SenMayo <- md[[names["SenMayo"]]]
-  um$FC      <- md[[names["FC"]]]
-  um$EffC    <- md[[names["EffC"]]]
+  um$SenMayo <- md[[score_cols["SenMayo"]]]
+  um$FC      <- md[[score_cols["FC"]]]
+  um$EffC    <- md[[score_cols["EffC"]]]
   ## Panel style: keep titles short (long titles get clipped at the panel
   ## edge when panels are arranged side by side), reserve right margin.
   th_umap <- theme_classic(base_size = 11) +
@@ -433,6 +551,23 @@ if (requireNamespace("ggplot2", quietly = TRUE)) {
   }
   save_side_by_side("FigS10_GSE220243_senmayo_umap", list(g1, g2, g3))
   save_side_by_side("FigS11_GSE220243_senmayo_fc_effc", list(g4, g5, g6))
+  if (!is.null(per_donor) && !is.null(stats$disease_contrast)) {
+    per_donor$group <- factor(per_donor$group, levels = c("Normal", "OA"))
+    p_donor <- ggplot(per_donor, aes(group, SenMayo, fill = group)) +
+      geom_boxplot(outlier.shape = NA, width = 0.55) +
+      geom_point(position = position_jitter(width = 0.08, height = 0), size = 2) +
+      scale_fill_manual(values = c("Normal" = "#00A087", "OA" = "#E64B35")) +
+      labs(title = "GSE220243: donor-level SenMayo score",
+           subtitle = sprintf("Exact two-sided Wilcoxon p = %.3g; each point is one donor",
+                              stats$disease_contrast$exact_Wilcoxon_P_two_sided),
+           x = NULL, y = "Donor mean SenMayo score") +
+      theme_classic(base_size = 11) + theme(legend.position = "none")
+    figdir <- file.path(root, "output", "figures", "GSE220243")
+    ggsave(file.path(figdir, "FigS12_GSE220243_donor_level_SenMayo.pdf"),
+           p_donor, width = 5, height = 4.5)
+    ggsave(file.path(figdir, "FigS12_GSE220243_donor_level_SenMayo.tiff"),
+           p_donor, width = 5, height = 4.5, dpi = 600, compression = "lzw")
+  }
   log_msg("Figures written to output/figures/GSE220243/")
 } else {
   log_msg("ggplot2 not available -> figures skipped (optional)")

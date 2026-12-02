@@ -4,15 +4,46 @@
 ## (base R only; no external packages required for these helpers)
 ## =====================================================================
 
-## Locate the repository root.  Works when the working directory is the
-## repository root, or when a script is run from scripts/.
+## Locate the repository root from the sourced file or the working directory.
+## Supports project root, scripts/, scripts/R/ and a parent working directory.
 repo_root <- function() {
-  candidates <- c(getwd(), dirname(sys.frame(1)$ofile %||% ""), normalizePath("../"))
-  for (cand in candidates) {
-    if (file.exists(file.path(cand, "data", "ref"))) return(normalizePath(cand))
+  source_file <- NA_character_
+  for (fr in rev(sys.frames())) {
+    candidate <- tryCatch(fr[["ofile"]], error = function(e) NULL)
+    if (!is.null(candidate) && length(candidate) > 0L &&
+        !is.na(candidate[1]) && nzchar(candidate[1])) {
+      source_file <- as.character(candidate[1])
+      break
+    }
+  }
+  source_dir <- if (!is.na(source_file)) {
+    tryCatch(dirname(normalizePath(source_file, mustWork = FALSE)),
+             error = function(e) NA_character_)
+  } else NA_character_
+  starts <- c(getwd(), source_dir,
+              tryCatch(normalizePath("../", mustWork = FALSE), error = function(e) NA_character_),
+              tryCatch(normalizePath("../..", mustWork = FALSE), error = function(e) NA_character_))
+  starts <- starts[!is.na(starts) & nzchar(starts)]
+  candidates <- character()
+  for (s in unique(starts)) {
+    p <- tryCatch(normalizePath(s, mustWork = FALSE), error = function(e) NA_character_)
+    if (is.na(p) || !nzchar(p)) next
+    repeat {
+      candidates <- c(candidates, p)
+      parent <- dirname(p)
+      if (identical(parent, p)) break
+      p <- parent
+    }
+  }
+  for (cand in unique(candidates)) {
+    if (file.exists(file.path(cand, "data", "ref"))) return(normalizePath(cand, mustWork = FALSE))
+    ## Compatibility with the local project layout where scripts/ sits beside
+    ## the analysis repository folder named Rcode/.
+    nested <- file.path(cand, "Rcode")
+    if (file.exists(file.path(nested, "data", "ref"))) return(normalizePath(nested, mustWork = FALSE))
   }
   stop("Could not locate the repository root (no data/ref directory found). ",
-       "Run from the repository root or setwd() to it.")
+       "Run source() from the project root or open the project as the RStudio working directory.")
 }
 
 ## Small `%||%` helper (base R alternative to purrr's operator).
@@ -142,4 +173,86 @@ load_senmayo <- function(root = repo_root()) {
   log_msg("!! SenMayo reference files not found; falling back to ", length(sen),
           " core SASP genes")
   sen
+}
+
+## Exact two-sided Wilcoxon where possible.  This helper never treats cells
+## as biological replicates; inputs must be donor- or patient-level values.
+exact_wilcox <- function(x, y, paired = FALSE) {
+  if (paired) {
+    stopifnot(length(x) == length(y))
+    suppressWarnings(wilcox.test(x, y, paired = TRUE, exact = TRUE))
+  } else {
+    suppressWarnings(wilcox.test(x, y, paired = FALSE, exact = TRUE))
+  }
+}
+
+## Donor-level AUC with a stratified bootstrap percentile CI.  The CI is
+## descriptive for very small cohorts and does not repair age confounding.
+donor_auc <- function(score, group, positive = "KOA", B = 2000L, seed = 123L) {
+  stopifnot(length(score) == length(group), B > 0L)
+  keep <- is.finite(score) & !is.na(group)
+  score <- score[keep]
+  group <- as.character(group[keep])
+  negative_candidates <- setdiff(unique(group), positive)
+  if (!positive %in% group || length(negative_candidates) < 1L)
+    stop("AUC requires both the positive group and one negative group")
+  negative <- negative_candidates[1]
+  keep <- group %in% c(positive, negative)
+  score <- score[keep]; group <- group[keep]
+  auc_fun <- function(s, g) {
+    a <- s[g == positive]; b <- s[g == negative]
+    (sum(outer(a, b, ">")) + 0.5 * sum(outer(a, b, "=="))) /
+      (length(a) * length(b))
+  }
+  est <- auc_fun(score, group)
+  set.seed(seed)
+  ia <- which(group == positive); ib <- which(group == negative)
+  boot <- replicate(B, {
+    idx <- c(sample(ia, length(ia), replace = TRUE),
+             sample(ib, length(ib), replace = TRUE))
+    auc_fun(score[idx], group[idx])
+  })
+  ci <- unname(stats::quantile(boot, c(0.025, 0.975), na.rm = TRUE))
+  list(estimate = est, ci_low = ci[1], ci_high = ci[2], bootstrap = boot)
+}
+
+## Safe median ratio: ratios are not interpretable when module scores cross 0.
+median_effect <- function(x, y) {
+  mx <- stats::median(x, na.rm = TRUE); my <- stats::median(y, na.rm = TRUE)
+  ratio <- if (mx > 0 && my > 0) mx / my else NA_real_
+  list(median_x = mx, median_y = my, median_difference = mx - my,
+       median_ratio = ratio)
+}
+
+## Expression-matched random-set null for a pseudobulk statistic.  The
+## observed statistic is compared with random gene sets drawn within
+## baseMean bins.  This is a gene-set specificity check, not a donor-level
+## disease test and not evidence of bona fide senescence.
+expression_matched_null <- function(result_df, genes, stat_col = "stat",
+                                    B = 1000L, bins = 10L, seed = 123L) {
+  stopifnot(all(c("gene", "baseMean", stat_col) %in% colnames(result_df)))
+  d <- result_df[is.finite(result_df$baseMean) &
+                   is.finite(result_df[[stat_col]]), , drop = FALSE]
+  genes <- intersect(unique(genes), d$gene)
+  if (length(genes) < 5L) stop("Too few gene-set genes with finite statistics")
+  breaks <- unique(stats::quantile(d$baseMean,
+                   probs = seq(0, 1, length.out = bins + 1L), na.rm = TRUE))
+  if (length(breaks) < 2L) stop("Expression-matched null requires variable baseMean values")
+  d$expr_bin <- cut(d$baseMean, breaks = breaks,
+                    include.lowest = TRUE, labels = FALSE)
+  d$expr_bin[is.na(d$expr_bin)] <- 1L
+  observed <- mean(d[[stat_col]][match(genes, d$gene)])
+  target_bins <- d$expr_bin[match(genes, d$gene)]
+  set.seed(seed)
+  null <- replicate(B, {
+    idx <- unlist(lapply(split(seq_len(nrow(d)), d$expr_bin), function(ii) {
+      k <- sum(target_bins == d$expr_bin[ii[1]])
+      if (k > 0) sample(ii, k, replace = k > length(ii)) else integer(0)
+    }), use.names = FALSE)
+    mean(d[[stat_col]][idx])
+  })
+  p_emp <- (1 + sum(abs(null - mean(null)) >= abs(observed - mean(null)))) / (B + 1)
+  list(gene_set_size = length(genes), observed_mean_stat = observed,
+       null_mean = mean(null), null_sd = stats::sd(null),
+       empirical_p_two_sided = p_emp, null_values = null)
 }
